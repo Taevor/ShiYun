@@ -2,6 +2,9 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:tools="http://schemas.android.com/tools">
 
+    <!-- 在线字典网络查询权限 -->
+    <uses-permission android:name="android.permission.INTERNET" />
+
     <application
         android:allowBackup="true"
         android:dataExtractionRules="@xml/data_extraction_rules"
@@ -32,6 +35,12 @@
                     android:scheme="shiyun"
                     android:host="work" />
             </intent-filter>
+            <!-- 接入 Android 系统选择文字浮动工具栏 [查字典] -->
+            <intent-filter android:label="查字典">
+                <action android:name="android.intent.action.PROCESS_TEXT" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="text/plain" />
+            </intent-filter>
         </activity>
 
         <!-- 诗云桌面横向名句小组件 -->
@@ -48,6 +57,17 @@
                 android:name="android.appwidget.provider"
                 android:resource="@xml/shiyun_quote_widget_info" />
         </receiver>
+
+        <!-- 诗云图片分享 FileProvider -->
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="com.shi.yun.fileprovider"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/file_paths" />
+        </provider>
     </application>
 
 </manifest>

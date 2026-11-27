@@ -60,17 +60,21 @@ fun VerticalPoemCardContent(
 
         val density = LocalDensity.current
         val baseFontSizePx = with(density) { 24.sp.toPx() }
-        val attributionFontSizePx = with(density) { 12.5.sp.toPx() }
+        // 作品名称与作者字号统一设定为诗句正文的 60%（24sp * 0.60 = 14.4sp）
+        val attributionFontSizePx = with(density) { (24.sp * 0.60f).toPx() }
         val columnSpacingPx = with(density) { 28.dp.toPx() }
         val lineSpacingPx = with(density) { 4.5.dp.toPx() }
-        val attrLineSpacingPx = with(density) { 2.dp.toPx() }
-        val attrTitleAuthorGapPx = with(density) { 7.dp.toPx() }
+        // 紧缩落款字间距：0.5dp，抵消字体度量自带的上下留白，视觉紧凑连贯而不重叠
+        val attrLineSpacingPx = with(density) { 0.5.dp.toPx() }
+        // 作品名与作者之间的间隔停顿
+        val attrTitleAuthorGapPx = with(density) { 3.5.dp.toPx() }
 
-        // 四周典雅留白边距
-        val paddingTopPx = with(density) { 26.dp.toPx() }
-        val paddingRightPx = with(density) { 30.dp.toPx() }
-        val paddingLeftPx = with(density) { 28.dp.toPx() }
-        val paddingBottomPx = with(density) { 26.dp.toPx() }
+        // 四周统一严格边缘留白（诗句至右上与作者至左下对角边距完全相同，形成协调对角呼应）
+        val unifiedMarginPx = with(density) { 28.dp.toPx() }
+        val paddingTopPx = unifiedMarginPx
+        val paddingRightPx = unifiedMarginPx
+        val paddingLeftPx = unifiedMarginPx
+        val paddingBottomPx = unifiedMarginPx
 
         val clauses = if (couplet != null) {
             listOf(couplet.line1, couplet.line2)
@@ -135,6 +139,7 @@ fun VerticalPoemCardContent(
             val nativeCanvas = drawContext.canvas.nativeCanvas
             val textPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
                 typeface = activeTypeface
+                textAlign = Paint.Align.CENTER
             }
 
             for (col in layoutResult.columns) {
@@ -155,6 +160,19 @@ fun VerticalPoemCardContent(
                         nativeCanvas.drawText(glyph.char.toString(), glyph.x, glyph.y, textPaint)
                     }
                 }
+            }
+
+            // 绘制落款作者下方专属小巧传统朱红长方形印章（上诗下云，纯正竖排长印金石风骨）
+            layoutResult.sealInfo?.let { seal ->
+                com.shi.yun.ui.seal.ShiYunSealHelper.drawSeal(
+                    canvas = nativeCanvas,
+                    x = seal.x,
+                    y = seal.y,
+                    width = seal.width,
+                    height = seal.height,
+                    orientation = com.shi.yun.ui.seal.ShiYunSealHelper.SealOrientation.VERTICAL,
+                    typeface = activeTypeface,
+                )
             }
         }
     }

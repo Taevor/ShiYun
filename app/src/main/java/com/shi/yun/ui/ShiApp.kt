@@ -121,6 +121,7 @@ fun ShiApp(
     targetWorkEventKey: Long = 0L,
     onTargetWorkIdConsumed: (() -> Unit)? = null,
     navigationChannel: Channel<String>? = null,
+    dictionaryQueryChannel: Channel<String>? = null,
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
@@ -260,6 +261,7 @@ fun ShiApp(
                 targetWorkEventKey = targetWorkEventKey,
                 onTargetWorkIdConsumed = onTargetWorkIdConsumed,
                 navigationChannel = navigationChannel,
+                dictionaryQueryChannel = dictionaryQueryChannel,
                 onSelectWork = { work ->
                     AppLogger.i("Detail", "进入作品详情: ID=${work.id}, 标题=${work.title}, 朝代=${work.dynasty}, 作者=${work.author}")
                     selectedWork = work
@@ -288,6 +290,7 @@ private fun MainContent(
     targetWorkEventKey: Long = 0L,
     onTargetWorkIdConsumed: (() -> Unit)? = null,
     navigationChannel: Channel<String>? = null,
+    dictionaryQueryChannel: Channel<String>? = null,
     onSelectWork: (Work) -> Unit,
     onDismissDetail: () -> Unit,
     modifier: Modifier = Modifier,
@@ -612,6 +615,8 @@ private fun MainContent(
                                         onWorkClick = { work, rect ->
                                             navigateToDetail(work, null, rect)
                                         },
+                                        readingPreferences = readingPreferences,
+                                        customFontRepository = customFontRepository,
                                     )
                                 }
                                 AppTab.CATEGORY -> {
@@ -716,6 +721,7 @@ private fun MainContent(
                     onRetryLoad = {
                         loadWorkDetail(work)
                     },
+                    dictionaryQueryChannel = dictionaryQueryChannel,
                 )
             }
         }

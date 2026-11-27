@@ -53,6 +53,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.shi.yun.common.log.AppLogger
 import com.shi.yun.data.model.ReadingFontFamily
+import com.shi.yun.data.model.ReadingOrientation
 import com.shi.yun.data.model.ReadingPreferences
 import com.shi.yun.data.repository.CustomFontRepository
 import kotlinx.coroutines.launch
@@ -204,21 +205,75 @@ fun ReadingSettingsSheet(
             ) {
                 if (selectedTab == 0) {
                     // ========== 选项卡一：基础外观 ==========
-                    // 1. 系统内置字体类型选择
-                    CompactChoiceRow(
-                        label = "内置字体",
-                        options = ReadingFontFamily.entries.map { it to it.displayName },
-                        selected = if (preferences.customFontId == null) preferences.fontType else null,
-                        onSelect = {
-                            onPreferencesChange(
-                                preferences.copy(
-                                    fontType = it,
-                                    customFontId = null,
-                                    customFontName = null,
+                    // 1. 排版方向选择（原内置字体选项位置：横排可用，竖排灰色禁用并提示）
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(36.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = "排版方向",
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = MaterialTheme.colorScheme.onSurface,
+                            modifier = Modifier.width(66.dp),
+                        )
+
+                        Spacer(modifier = Modifier.width(8.dp))
+
+                        Row(
+                            modifier = Modifier.weight(1f),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            // 横排选项：正常可用生效
+                            val isHorizontalSelected = preferences.orientation == ReadingOrientation.HORIZONTAL
+                            Box(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(
+                                        if (isHorizontalSelected) MaterialTheme.colorScheme.primaryContainer
+                                        else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f)
+                                    )
+                                    .clickable {
+                                        AppLogger.interaction("ReadingSettingsSheet", "OrientationChoice", "Click", "SUCCESS", "切换排版方向: 横排")
+                                        onPreferencesChange(preferences.copy(orientation = ReadingOrientation.HORIZONTAL))
+                                    }
+                                    .padding(vertical = 6.dp),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Text(
+                                    text = "横排",
+                                    fontSize = 12.sp,
+                                    fontWeight = if (isHorizontalSelected) FontWeight.Bold else FontWeight.Normal,
+                                    color = if (isHorizontalSelected) MaterialTheme.colorScheme.onPrimaryContainer
+                                    else MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
-                            )
-                        },
-                    )
+                            }
+
+                            // 竖排选项：灰色禁用状态 (alpha = 0.4f)，点击弹出 Toast 提示：“竖排版式暂未完成适配”，不触发真正切换
+                            Box(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.3f))
+                                    .clickable {
+                                        AppLogger.interaction("ReadingSettingsSheet", "OrientationChoice", "Click", "DISABLED", "点击禁用竖排")
+                                        Toast.makeText(context, "竖排版式暂未完成适配", Toast.LENGTH_SHORT).show()
+                                    }
+                                    .padding(vertical = 6.dp),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Text(
+                                    text = "竖排",
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Normal,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.4f),
+                                )
+                            }
+                        }
+                    }
 
                     // 2. 已导入的自定义字体列表
                     if (customFonts.isNotEmpty()) {

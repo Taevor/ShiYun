@@ -719,7 +719,7 @@ class RoomWorkRepositoryTest {
         assertEquals(Genre.POEM, item.genre)
         assertEquals("床前明月光，疑是地上霜。", item.excerpt)
         assertEquals("〔唐〕李白", item.formatAuthorDynasty())
-        assertEquals("〔唐〕李白  ·  诗", item.formatAuthorDynastyGenre())
+        assertEquals("〔唐〕李白 · 诗", item.formatAuthorDynastyGenre())
     }
 
     // =========================================================================

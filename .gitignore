@@ -60,3 +60,44 @@ captures/
 Thumbs.db
 ehthumbs.db
 [Dd]esktop.ini
+
+# 数据库文件
+*.db
+*.db-shm
+*.db-wal
+*.db.bak*
+app/src/main/assets/database/*.db
+app/src/main/assets/database/*.db-shm
+app/src/main/assets/database/*.db-wal
+app/src/main/assets/database/*.bak*
+
+# 语料与数据目录
+DownloadedProjects/
+ProcessedProjects/
+ClassicalLiteratureLibrary/
+Haitang_Import_Preparation/
+ShiYun_ProjectData/
+ShiYun_Standardized_Data/
+
+# 数据库辅助脚本
+check_shiyun.py
+show_schema.py
+check_types.py
+check_coverage.py
+check_real.py
+check_source.py
+
+# 只跟踪 app/ 和根构建文件，其余目录一律忽略
+/*
+!/app/
+!/build.gradle.kts
+!/settings.gradle.kts
+!/gradle.properties
+!/gradlew
+!/gradlew.bat
+!/gradle/
+!/.gitignore
+!/README.md
+!/LICENSE
+!/CHANGELOG.md
+!/NOTICE.md

@@ -25,17 +25,28 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Surface
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.platform.LocalConfiguration
-import androidx.compose.ui.unit.Velocity
 import com.shi.yun.data.model.AnnotationItem
 import com.shi.yun.data.model.AuxiliaryContent
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.layout.boundsInWindow
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.flow.receiveAsFlow
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.ui.platform.LocalTextToolbar
+import androidx.compose.ui.platform.TextToolbar
+import androidx.compose.ui.platform.TextToolbarStatus
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.ui.platform.LocalDensity
 import kotlin.math.abs
+import kotlin.math.roundToInt
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -48,6 +59,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -56,6 +68,7 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.IconButton
@@ -70,6 +83,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -83,6 +97,8 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.PointerInputScope
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -91,11 +107,24 @@ import androidx.compose.ui.text.style.TextIndent
 import androidx.compose.ui.text.TextMeasurer
 import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.layout.LayoutCoordinates
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextLayoutResult
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.withStyle
+import com.shi.yun.data.dictionary.OnlineDictionaryService
+import com.shi.yun.data.model.DictionaryUiState
 import com.shi.yun.common.log.AppLogger
 import com.shi.yun.data.model.Genre
 import com.shi.yun.data.model.LayoutType
@@ -141,7 +170,13 @@ data class PoemLayoutConfig(
     val firstLineIndentSpaces: Int = 2,
     val backgroundColor: Color? = null,
     val textColor: Color? = null,
+    val isVertical: Boolean = false,
 ) {
+    val titleFontSize: TextUnit get() = DetailTypographyScale.titleFontSize(bodyFontSize)
+    val authorFontSize: TextUnit get() = DetailTypographyScale.authorDynastyGenreFontSize(bodyFontSize)
+    val auxiliaryFontSize: TextUnit get() = DetailTypographyScale.auxiliaryContentFontSize(bodyFontSize)
+    val auxiliaryLineHeight: TextUnit get() = DetailTypographyScale.auxiliaryLineHeight(bodyFontSize)
+
     companion object {
         val Default = PoemLayoutConfig()
     }
@@ -155,6 +190,273 @@ enum class DetailContentStatus {
     SUCCESS,    // 加载成功并已呈现正文
     NOT_FOUND,  // 作品不存在或已被废弃
     ERROR;      // 加载异常失败
+}
+
+/**
+ * 完全屏蔽系统文本工具栏（Floating ActionMode），确保只有诗云专属浮层胶囊展示
+ */
+private object NoOpTextToolbar : TextToolbar {
+    override val status: TextToolbarStatus = TextToolbarStatus.Hidden
+    override fun hide() {}
+    override fun showMenu(
+        rect: Rect,
+        onCopyRequested: (() -> Unit)?,
+        onPasteRequested: (() -> Unit)?,
+        onCutRequested: (() -> Unit)?,
+        onSelectAllRequested: (() -> Unit)?
+    ) {}
+}
+
+private class PoemLineLayoutData(
+    val lineIndex: Int,
+    val lineText: String,
+    val layoutResult: TextLayoutResult,
+    val coordinates: LayoutCoordinates,
+)
+
+private class PoemTextLayoutRegistry {
+    val lines = mutableMapOf<Int, PoemLineLayoutData>()
+
+    fun register(lineIndex: Int, text: String, layoutResult: TextLayoutResult, coordinates: LayoutCoordinates) {
+        lines[lineIndex] = PoemLineLayoutData(lineIndex, text, layoutResult, coordinates)
+    }
+
+    fun unregister(lineIndex: Int) {
+        lines.remove(lineIndex)
+    }
+
+    fun findPosition(windowPos: Offset): PoemTextPosition? {
+        val attachedLines = lines.values.filter { it.coordinates.isAttached }.sortedBy { it.lineIndex }
+        if (attachedLines.isEmpty()) return null
+
+        var bestLine = attachedLines.first()
+        var bestDistY = Float.MAX_VALUE
+
+        for (item in attachedLines) {
+            val local = item.coordinates.windowToLocal(windowPos)
+            val lineTop = 0f
+            val lineBottom = item.layoutResult.size.height.toFloat()
+            val distY = if (local.y < lineTop) lineTop - local.y
+            else if (local.y > lineBottom) local.y - lineBottom
+            else 0f
+
+            if (distY < bestDistY) {
+                bestDistY = distY
+                bestLine = item
+            }
+        }
+
+        val local = bestLine.coordinates.windowToLocal(windowPos)
+        val offset = bestLine.layoutResult.getOffsetForPosition(local)
+        val clampedOffset = offset.coerceIn(0, bestLine.lineText.length)
+        return PoemTextPosition(bestLine.lineIndex, clampedOffset)
+    }
+
+    fun findStartPosition(windowPos: Offset): PoemTextPosition? {
+        val raw = findPosition(windowPos) ?: return null
+        val lineText = lines[raw.lineIndex]?.lineText ?: return null
+        if (lineText.isEmpty()) return null
+        return if (raw.charIndex >= lineText.length) {
+            val nextLine = lines.values
+                .filter { it.coordinates.isAttached && it.lineIndex > raw.lineIndex && it.lineText.isNotEmpty() }
+                .minByOrNull { it.lineIndex }
+            if (nextLine != null) {
+                PoemTextPosition(nextLine.lineIndex, 0)
+            } else {
+                PoemTextPosition(raw.lineIndex, (lineText.length - 1).coerceAtLeast(0))
+            }
+        } else {
+            PoemTextPosition(raw.lineIndex, raw.charIndex.coerceIn(0, lineText.length - 1))
+        }
+    }
+
+    fun findEndPosition(windowPos: Offset): PoemTextPosition? {
+        val raw = findPosition(windowPos) ?: return null
+        val lineText = lines[raw.lineIndex]?.lineText ?: return null
+        if (lineText.isEmpty()) return null
+        return if (raw.charIndex <= 0) {
+            val prevLine = lines.values
+                .filter { it.coordinates.isAttached && it.lineIndex < raw.lineIndex && it.lineText.isNotEmpty() }
+                .maxByOrNull { it.lineIndex }
+            if (prevLine != null) {
+                PoemTextPosition(prevLine.lineIndex, prevLine.lineText.length)
+            } else {
+                PoemTextPosition(raw.lineIndex, 1.coerceAtMost(lineText.length))
+            }
+        } else {
+            PoemTextPosition(raw.lineIndex, raw.charIndex.coerceIn(1, lineText.length))
+        }
+    }
+}
+
+private fun combineHandleBounds(startRect: Rect, endRect: Rect): Rect {
+    return when {
+        startRect != Rect.Zero && endRect != Rect.Zero -> Rect(
+            left = minOf(startRect.left, endRect.left),
+            top = minOf(startRect.top, endRect.top),
+            right = maxOf(startRect.right, endRect.right),
+            bottom = maxOf(startRect.bottom, endRect.bottom),
+        )
+        startRect != Rect.Zero -> startRect
+        endRect != Rect.Zero -> endRect
+        else -> Rect.Zero
+    }
+}
+
+private fun calculateSelectionHandleRects(
+    layout: TextLayoutResult,
+    coordinates: LayoutCoordinates,
+    start: Int,
+    end: Int,
+): Pair<Rect, Rect> {
+    if (!coordinates.isAttached || layout.layoutInput.text.isEmpty()) return Pair(Rect.Zero, Rect.Zero)
+    val textLen = layout.layoutInput.text.length
+    val s = start.coerceIn(0, textLen - 1)
+    val e = (end - 1).coerceIn(s, textLen - 1)
+
+    val startBox = layout.getBoundingBox(s)
+    val endBox = layout.getBoundingBox(e)
+
+    val startLocalRect = Rect(startBox.left, startBox.top, startBox.left, startBox.bottom)
+    val endLocalRect = Rect(endBox.right, endBox.top, endBox.right, endBox.bottom)
+
+    val startWindowRect = Rect(
+        topLeft = coordinates.localToWindow(startLocalRect.topLeft),
+        bottomRight = coordinates.localToWindow(startLocalRect.bottomRight),
+    )
+    val endWindowRect = Rect(
+        topLeft = coordinates.localToWindow(endLocalRect.topLeft),
+        bottomRight = coordinates.localToWindow(endLocalRect.bottomRight),
+    )
+    return Pair(startWindowRect, endWindowRect)
+}
+
+private fun calculateRegistryHandlePair(
+    registry: PoemTextLayoutRegistry,
+    startPos: PoemTextPosition,
+    endPos: PoemTextPosition,
+): Pair<Rect, Rect> {
+    val startLine = registry.lines[startPos.lineIndex]
+    val endLine = registry.lines[endPos.lineIndex]
+
+    val startHandle = if (startLine != null && startLine.coordinates.isAttached && startLine.lineText.isNotEmpty()) {
+        val s = startPos.charIndex.coerceIn(0, startLine.lineText.length - 1)
+        val box = startLine.layoutResult.getBoundingBox(s)
+        val localRect = Rect(box.left, box.top, box.left, box.bottom)
+        Rect(
+            topLeft = startLine.coordinates.localToWindow(localRect.topLeft),
+            bottomRight = startLine.coordinates.localToWindow(localRect.bottomRight),
+        )
+    } else Rect.Zero
+
+    val endHandle = if (endLine != null && endLine.coordinates.isAttached && endLine.lineText.isNotEmpty()) {
+        val e = (endPos.charIndex - 1).coerceIn(0, endLine.lineText.length - 1)
+        val box = endLine.layoutResult.getBoundingBox(e)
+        val localRect = Rect(box.right, box.top, box.right, box.bottom)
+        Rect(
+            topLeft = endLine.coordinates.localToWindow(localRect.topLeft),
+            bottomRight = endLine.coordinates.localToWindow(localRect.bottomRight),
+        )
+    } else Rect.Zero
+
+    return Pair(startHandle, endHandle)
+}
+
+private fun findVerticalPosition(
+    windowPos: Offset,
+    charCoordinatesMap: Map<Pair<Int, Int>, LayoutCoordinates>,
+    rawLines: List<String>,
+): PoemTextPosition? {
+    val attached = charCoordinatesMap.entries.filter { it.value.isAttached }
+    if (attached.isEmpty()) return null
+
+    var bestEntry = attached.first()
+    var bestDistSq = Float.MAX_VALUE
+
+    for (entry in attached) {
+        val bounds = entry.value.boundsInWindow()
+        val centerX = bounds.center.x
+        val centerY = bounds.center.y
+        val dx = windowPos.x - centerX
+        val dy = windowPos.y - centerY
+        val distSq = dx * dx + dy * dy
+        if (distSq < bestDistSq) {
+            bestDistSq = distSq
+            bestEntry = entry
+        }
+    }
+
+    val (lineIdx, charIdx) = bestEntry.key
+    val lineText = rawLines.getOrNull(lineIdx) ?: ""
+    val bounds = bestEntry.value.boundsInWindow()
+    val isAfter = windowPos.y > bounds.center.y
+    val adjustedCharIdx = if (isAfter) minOf(lineText.length, charIdx + 1) else charIdx
+    return PoemTextPosition(lineIdx, adjustedCharIdx)
+}
+
+private fun findVerticalStartPosition(
+    windowPos: Offset,
+    charCoordinatesMap: Map<Pair<Int, Int>, LayoutCoordinates>,
+    rawLines: List<String>,
+): PoemTextPosition? {
+    val raw = findVerticalPosition(windowPos, charCoordinatesMap, rawLines) ?: return null
+    val lineText = rawLines.getOrNull(raw.lineIndex) ?: return null
+    if (lineText.isEmpty()) return null
+    return if (raw.charIndex >= lineText.length) {
+        if (raw.lineIndex + 1 < rawLines.size && rawLines[raw.lineIndex + 1].isNotEmpty()) {
+            PoemTextPosition(raw.lineIndex + 1, 0)
+        } else {
+            PoemTextPosition(raw.lineIndex, (lineText.length - 1).coerceAtLeast(0))
+        }
+    } else {
+        PoemTextPosition(raw.lineIndex, raw.charIndex.coerceIn(0, lineText.length - 1))
+    }
+}
+
+private fun findVerticalEndPosition(
+    windowPos: Offset,
+    charCoordinatesMap: Map<Pair<Int, Int>, LayoutCoordinates>,
+    rawLines: List<String>,
+): PoemTextPosition? {
+    val raw = findVerticalPosition(windowPos, charCoordinatesMap, rawLines) ?: return null
+    val lineText = rawLines.getOrNull(raw.lineIndex) ?: return null
+    if (lineText.isEmpty()) return null
+    return if (raw.charIndex <= 0) {
+        if (raw.lineIndex - 1 >= 0 && rawLines[raw.lineIndex - 1].isNotEmpty()) {
+            PoemTextPosition(raw.lineIndex - 1, rawLines[raw.lineIndex - 1].length)
+        } else {
+            PoemTextPosition(raw.lineIndex, 1.coerceAtMost(lineText.length))
+        }
+    } else {
+        PoemTextPosition(raw.lineIndex, raw.charIndex.coerceIn(1, lineText.length))
+    }
+}
+
+private fun calculateVerticalHandlePair(
+    charCoordinatesMap: Map<Pair<Int, Int>, LayoutCoordinates>,
+    rawLines: List<String>,
+    startPos: PoemTextPosition,
+    endPos: PoemTextPosition,
+): Pair<Rect, Rect> {
+    val startLine = rawLines.getOrNull(startPos.lineIndex) ?: ""
+    val s = startPos.charIndex.coerceIn(0, (startLine.length - 1).coerceAtLeast(0))
+    val startCoords = charCoordinatesMap[Pair(startPos.lineIndex, s)]
+
+    val startRect = if (startCoords != null && startCoords.isAttached) {
+        val b = startCoords.boundsInWindow()
+        Rect(left = b.left, top = b.top, right = b.right, bottom = b.top)
+    } else Rect.Zero
+
+    val endLine = rawLines.getOrNull(endPos.lineIndex) ?: ""
+    val e = (endPos.charIndex - 1).coerceIn(0, (endLine.length - 1).coerceAtLeast(0))
+    val endCoords = charCoordinatesMap[Pair(endPos.lineIndex, e)]
+
+    val endRect = if (endCoords != null && endCoords.isAttached) {
+        val b = endCoords.boundsInWindow()
+        Rect(left = b.left, top = b.bottom, right = b.right, bottom = b.bottom)
+    } else Rect.Zero
+
+    return Pair(startRect, endRect)
 }
 
 /**
@@ -186,24 +488,79 @@ fun DetailScreen(
     isAuxiliaryLoading: Boolean = false,
     contentStatus: DetailContentStatus = if (work.content.isNotBlank()) DetailContentStatus.SUCCESS else DetailContentStatus.LOADING,
     onRetryLoad: (() -> Unit)? = null,
+    dictionaryQueryChannel: Channel<String>? = null,
     modifier: Modifier = Modifier,
 ) {
     val scrollState = rememberScrollState()
     var showSettingsSheet by rememberSaveable { mutableStateOf(false) }
+    var showShareDialog by rememberSaveable { mutableStateOf(false) }
     var showAuxiliaryPanel by rememberSaveable { mutableStateOf(false) }
     var selectedAuxiliaryTab by rememberSaveable { mutableStateOf(AuxiliaryTab.ANNOTATION) }
+
+    // 在线字典状态
+    var showDictionaryPanel by rememberSaveable { mutableStateOf(false) }
+    var dictionaryUiState by remember { mutableStateOf<DictionaryUiState>(DictionaryUiState.Idle) }
+    val coroutineScope = rememberCoroutineScope()
+    var customShareContent by remember { mutableStateOf<String?>(null) }
+
+    // 诗词正文选词与文字选择状态（纯诗云自定义菜单，零系统原生浮动菜单）
+    var activePoemSelection by remember { mutableStateOf<PoemSelectedText?>(null) }
+    var isDraggingHandle by remember { mutableStateOf(false) }
+    val layoutRegistry = remember { PoemTextLayoutRegistry() }
+    val charCoordinatesMap = remember { mutableMapOf<Pair<Int, Int>, LayoutCoordinates>() }
+    var poemAreaCoordinates by remember { mutableStateOf<LayoutCoordinates?>(null) }
+    val clipboardManager = LocalClipboardManager.current
+
+    fun performDictionaryQuery(rawKw: String) {
+        val clean = PoemTextSelectionHelper.cleanPunctuation(rawKw)
+        if (clean.isBlank()) return
+        activePoemSelection = null
+        showDictionaryPanel = true
+        showAuxiliaryPanel = false
+        dictionaryUiState = DictionaryUiState.Loading(clean)
+        coroutineScope.launch {
+            val result = OnlineDictionaryService.instance.query(clean)
+            dictionaryUiState = result.fold(
+                onSuccess = { entry -> DictionaryUiState.Success(entry) },
+                onFailure = { err -> DictionaryUiState.Error(clean, err.message ?: "查询失败，请稍后重试") },
+            )
+        }
+    }
+
+    // 监听系统文本工具栏 [查字典] Intent 触发事件
+    LaunchedEffect(dictionaryQueryChannel) {
+        dictionaryQueryChannel?.receiveAsFlow()?.collect { kw ->
+            if (kw.isNotBlank()) {
+                performDictionaryQuery(kw)
+            }
+        }
+    }
 
     // 当作品 ID 变更时（如通过小组件热唤醒换篇或选本切篇），重置正文滚动条与面板状态
     LaunchedEffect(work.id) {
         scrollState.scrollTo(0)
         showAuxiliaryPanel = false
         showSettingsSheet = false
+        showShareDialog = false
+        showDictionaryPanel = false
+        customShareContent = null
+        activePoemSelection = null
+        isDraggingHandle = false
+        layoutRegistry.lines.clear()
+        charCoordinatesMap.clear()
     }
 
-    // 当辅助内容面板展开时，系统返回键优先收起辅助面板
-    BackHandler(enabled = showAuxiliaryPanel) {
-        AppLogger.interaction("DetailScreen", "SystemBack", "CloseAuxiliaryPanel", "SUCCESS", "系统返回键收起辅助面板")
-        showAuxiliaryPanel = false
+    // 当存在文本选区、辅助内容面板或字典面板展开时，系统返回键优先收起
+    BackHandler(enabled = activePoemSelection != null || showAuxiliaryPanel || showDictionaryPanel) {
+        if (activePoemSelection != null) {
+            activePoemSelection = null
+        } else if (showDictionaryPanel) {
+            AppLogger.interaction("DetailScreen", "SystemBack", "CloseDictionaryPanel", "SUCCESS", "系统返回键收起字典面板")
+            showDictionaryPanel = false
+        } else if (showAuxiliaryPanel) {
+            AppLogger.interaction("DetailScreen", "SystemBack", "CloseAuxiliaryPanel", "SUCCESS", "系统返回键收起辅助面板")
+            showAuxiliaryPanel = false
+        }
     }
 
     // 双击收藏轻量反馈状态
@@ -267,12 +624,13 @@ fun DetailScreen(
 
     val contentAlpha = LocalContainerContentAlpha.current
 
-    Box(
-        modifier = modifier
-            .fillMaxSize()
-            .statusBarsPadding()
-            .navigationBarsPadding(),
-    ) {
+    CompositionLocalProvider(LocalTextToolbar provides NoOpTextToolbar) {
+        Box(
+            modifier = modifier
+                .fillMaxSize()
+                .statusBarsPadding()
+                .navigationBarsPadding(),
+        ) {
         // 1. 底层：主阅读界面（包含顶部返回/设置/收藏栏、正文独立滚动卡片、底部辅助入口与选本控制栏）
         Column(
             modifier = Modifier
@@ -312,6 +670,17 @@ fun DetailScreen(
                         modifier = Modifier.size(48.dp),
                     ) {
                         SettingsSlidersIcon(tint = MaterialTheme.colorScheme.onSurface)
+                    }
+
+                    // 作品分享画卷按钮（全区域 48dp 响应，中式极简节点连线图标）
+                    IconButton(
+                        onClick = {
+                            AppLogger.interaction("DetailScreen", "TopShareButton", "Click", "SUCCESS", "呼出作品分享画卷预览")
+                            showShareDialog = true
+                        },
+                        modifier = Modifier.size(48.dp),
+                    ) {
+                        com.shi.yun.ui.share.ShareIcon(tint = MaterialTheme.colorScheme.onSurface)
                     }
 
                     // 收藏红心按钮（全区域 48dp 响应，并与正文双击共用同一收藏状态及视觉反馈动效）
@@ -398,15 +767,23 @@ fun DetailScreen(
                     .fillMaxWidth()
                     .weight(1f)
                     .then(swipeModifier)
-                    .pointerInput(work.id, isFavorite) {
-                        detectTapGestures(
-                            onDoubleTap = {
-                                val next = !isFavorite
-                                onToggleFavorite()
-                                feedbackIsFavorite = next
-                                feedbackTrigger++
-                            },
-                        )
+                    .pointerInput(work.id, isFavorite, activePoemSelection != null) {
+                        if (activePoemSelection != null) {
+                            detectTapGestures(
+                                onTap = {
+                                    activePoemSelection = null
+                                },
+                            )
+                        } else {
+                            detectTapGestures(
+                                onDoubleTap = {
+                                    val next = !isFavorite
+                                    onToggleFavorite()
+                                    feedbackIsFavorite = next
+                                    feedbackTrigger++
+                                },
+                            )
+                        }
                     },
                 contentAlignment = Alignment.TopCenter,
             ) {
@@ -437,53 +814,208 @@ fun DetailScreen(
                 ) { currentWork ->
                     val pageScrollState = rememberScrollState()
 
-                    Column(
-                        modifier = Modifier
-                            .widthIn(max = 600.dp)
-                            .fillMaxWidth()
-                            .padding(horizontal = 16.dp, vertical = 8.dp)
-                            .verticalScroll(pageScrollState)
-                            .padding(horizontal = layoutConfig.horizontalPadding, vertical = 24.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                    ) {
-                        // 1. 标题与作者信息层级
-                        PoemTitleSection(work = currentWork)
+                    val isVerticalMode = layoutConfig.isVertical && currentWork.genre != Genre.WEN && currentWork.layout != LayoutType.PROSE
 
-                        // 2. 小序 / 题记区块（若存在且不为空白，且过滤脏数据 "null"）
-                        val preface = currentWork.preface?.trim()?.takeIf { it.isNotEmpty() && it != "null" }
-                        if (preface != null) {
-                            Spacer(modifier = Modifier.height(20.dp))
-                            PoemPrefaceSection(preface = preface)
+                    // 竖排/横排切换或垂直滚动时同步刷新手柄与胶囊窗口坐标，保持手柄紧贴文字边界
+                    LaunchedEffect(pageScrollState.value) {
+                        val sel = activePoemSelection
+                        if (sel != null && !isVerticalMode && !isDraggingHandle) {
+                            val handlePair = calculateRegistryHandlePair(layoutRegistry, sel.startPos, sel.endPos)
+                            val bounds = combineHandleBounds(handlePair.first, handlePair.second)
+                            if (bounds != Rect.Zero) {
+                                activePoemSelection = sel.copy(
+                                    selectionBoundsInWindow = bounds,
+                                    startHandleRect = handlePair.first,
+                                    endHandleRect = handlePair.second,
+                                )
+                            }
+                        }
+                    }
+
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .onGloballyPositioned { poemAreaCoordinates = it }
+                    ) {
+                        // 正文阅读区域：屏蔽系统原生菜单，纯净中式字词识别与浮动操作胶囊，排版零位移
+                        Column(
+                            modifier = Modifier
+                                .widthIn(max = 600.dp)
+                                .fillMaxWidth()
+                                .align(Alignment.TopCenter)
+                                .padding(horizontal = 16.dp, vertical = 8.dp)
+                                .verticalScroll(pageScrollState)
+                                .padding(horizontal = layoutConfig.horizontalPadding, vertical = 24.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                        ) {
+                            // 1. 标题与作者信息层级
+                            PoemTitleSection(work = currentWork, config = layoutConfig)
+
+                            // 2. 小序 / 题记区块（若存在且不为空白，且过滤脏数据 "null"）
+                            val preface = currentWork.preface?.trim()?.takeIf { it.isNotEmpty() && it != "null" }
+                            if (preface != null) {
+                                Spacer(modifier = Modifier.height(20.dp))
+                                PoemPrefaceSection(preface = preface)
+                            }
+
+                            Spacer(modifier = Modifier.height(28.dp))
+
+                            // 3. 完整正文排版（根据体裁与排版契约动态渲染，受全屏统一透明度驱动，绝不修改原始数据）
+                            PoemContentLayout(
+                                work = currentWork,
+                                config = layoutConfig,
+                                contentStatus = contentStatus,
+                                onRetryLoad = onRetryLoad,
+                                activeSelection = activePoemSelection,
+                                onSelectText = { activePoemSelection = it },
+                                onClearSelection = { activePoemSelection = null },
+                                layoutRegistry = layoutRegistry,
+                                charCoordinatesMap = charCoordinatesMap,
+                            )
+
+                            // 底部留白，保障视觉呼吸感
+                            Spacer(modifier = Modifier.height(32.dp))
                         }
 
-                        Spacer(modifier = Modifier.height(28.dp))
-
-                        // 3. 完整正文排版（根据体裁与排版契约动态渲染，受全屏统一透明度驱动，绝不修改原始数据）
-                        PoemContentLayout(
-                            work = currentWork,
-                            config = layoutConfig,
-                            contentStatus = contentStatus,
-                            onRetryLoad = onRetryLoad,
-                        )
-
-                        // 底部留白，保障视觉呼吸感
-                        Spacer(modifier = Modifier.height(32.dp))
+                        // 独立悬浮手柄层（Overlay），完全独立于 Column 与正文排版树，排版零位移
+                        val currentCoords = poemAreaCoordinates
+                        val currentSel = activePoemSelection
+                        if (currentSel != null && currentSel.isLongPressWithHandles && currentCoords != null && currentCoords.isAttached) {
+                            PoemSelectionHandlesOverlay(
+                                selection = currentSel,
+                                rootCoordinates = currentCoords,
+                                isVertical = isVerticalMode,
+                                onDragStarted = { isDraggingHandle = true },
+                                onDragFinished = {
+                                    isDraggingHandle = false
+                                    val sel = activePoemSelection ?: return@PoemSelectionHandlesOverlay
+                                    if (isVerticalMode) {
+                                        val rawLines = currentWork.content.split("\n").map { it.trim() }.filter { it.isNotEmpty() }
+                                        val handlePair = calculateVerticalHandlePair(charCoordinatesMap, rawLines, sel.startPos, sel.endPos)
+                                        val bounds = combineHandleBounds(handlePair.first, handlePair.second)
+                                        activePoemSelection = sel.copy(
+                                            selectionBoundsInWindow = if (bounds != Rect.Zero) bounds else sel.selectionBoundsInWindow,
+                                            startHandleRect = handlePair.first,
+                                            endHandleRect = handlePair.second,
+                                        )
+                                    } else {
+                                        val handlePair = calculateRegistryHandlePair(layoutRegistry, sel.startPos, sel.endPos)
+                                        val bounds = combineHandleBounds(handlePair.first, handlePair.second)
+                                        activePoemSelection = sel.copy(
+                                            selectionBoundsInWindow = if (bounds != Rect.Zero) bounds else sel.selectionBoundsInWindow,
+                                            startHandleRect = handlePair.first,
+                                            endHandleRect = handlePair.second,
+                                        )
+                                    }
+                                },
+                                onDragStartHandle = { pointerInWindow ->
+                                    val sel = activePoemSelection ?: return@PoemSelectionHandlesOverlay
+                                    if (isVerticalMode) {
+                                        val rawLines = currentWork.content.split("\n").map { it.trim() }.filter { it.isNotEmpty() }
+                                        val newStartPos = findVerticalStartPosition(pointerInWindow, charCoordinatesMap, rawLines)
+                                        if (newStartPos != null && newStartPos < sel.endPos) {
+                                            val text = PoemTextSelectionHelper.extractTextBetween(newStartPos, sel.endPos) { lineIdx ->
+                                                rawLines.getOrNull(lineIdx)
+                                            }
+                                            if (text.isNotEmpty()) {
+                                                val handlePair = calculateVerticalHandlePair(charCoordinatesMap, rawLines, newStartPos, sel.endPos)
+                                                activePoemSelection = sel.copy(
+                                                    startLineIndex = newStartPos.lineIndex,
+                                                    startCharIndex = newStartPos.charIndex,
+                                                    fullLine = rawLines.getOrNull(newStartPos.lineIndex) ?: sel.fullLine,
+                                                    selectedText = text,
+                                                    cleanKeyword = PoemTextSelectionHelper.cleanPunctuation(text),
+                                                    startHandleRect = handlePair.first,
+                                                    endHandleRect = handlePair.second,
+                                                )
+                                            }
+                                        }
+                                    } else {
+                                        val newStartPos = layoutRegistry.findStartPosition(pointerInWindow)
+                                        if (newStartPos != null && newStartPos < sel.endPos) {
+                                            val text = PoemTextSelectionHelper.extractTextBetween(newStartPos, sel.endPos) { lineIdx ->
+                                                layoutRegistry.lines[lineIdx]?.lineText
+                                            }
+                                            if (text.isNotEmpty()) {
+                                                val handlePair = calculateRegistryHandlePair(layoutRegistry, newStartPos, sel.endPos)
+                                                activePoemSelection = sel.copy(
+                                                    startLineIndex = newStartPos.lineIndex,
+                                                    startCharIndex = newStartPos.charIndex,
+                                                    fullLine = layoutRegistry.lines[newStartPos.lineIndex]?.lineText ?: sel.fullLine,
+                                                    selectedText = text,
+                                                    cleanKeyword = PoemTextSelectionHelper.cleanPunctuation(text),
+                                                    startHandleRect = handlePair.first,
+                                                    endHandleRect = handlePair.second,
+                                                )
+                                            }
+                                        }
+                                    }
+                                },
+                                onDragEndHandle = { pointerInWindow ->
+                                    val sel = activePoemSelection ?: return@PoemSelectionHandlesOverlay
+                                    if (isVerticalMode) {
+                                        val rawLines = currentWork.content.split("\n").map { it.trim() }.filter { it.isNotEmpty() }
+                                        val newEndPos = findVerticalEndPosition(pointerInWindow, charCoordinatesMap, rawLines)
+                                        if (newEndPos != null && newEndPos > sel.startPos) {
+                                            val text = PoemTextSelectionHelper.extractTextBetween(sel.startPos, newEndPos) { lineIdx ->
+                                                rawLines.getOrNull(lineIdx)
+                                            }
+                                            if (text.isNotEmpty()) {
+                                                val handlePair = calculateVerticalHandlePair(charCoordinatesMap, rawLines, sel.startPos, newEndPos)
+                                                activePoemSelection = sel.copy(
+                                                    endLineIndex = newEndPos.lineIndex,
+                                                    endCharIndex = newEndPos.charIndex,
+                                                    selectedText = text,
+                                                    cleanKeyword = PoemTextSelectionHelper.cleanPunctuation(text),
+                                                    startHandleRect = handlePair.first,
+                                                    endHandleRect = handlePair.second,
+                                                )
+                                            }
+                                        }
+                                    } else {
+                                        val newEndPos = layoutRegistry.findEndPosition(pointerInWindow)
+                                        if (newEndPos != null && newEndPos > sel.startPos) {
+                                            val text = PoemTextSelectionHelper.extractTextBetween(sel.startPos, newEndPos) { lineIdx ->
+                                                layoutRegistry.lines[lineIdx]?.lineText
+                                            }
+                                            if (text.isNotEmpty()) {
+                                                val handlePair = calculateRegistryHandlePair(layoutRegistry, sel.startPos, newEndPos)
+                                                activePoemSelection = sel.copy(
+                                                    endLineIndex = newEndPos.lineIndex,
+                                                    endCharIndex = newEndPos.charIndex,
+                                                    selectedText = text,
+                                                    cleanKeyword = PoemTextSelectionHelper.cleanPunctuation(text),
+                                                    startHandleRect = handlePair.first,
+                                                    endHandleRect = handlePair.second,
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            )
+                        }
                     }
                 }
 
-                // 浮层遮罩拦截层：当辅助面板展开时，正文区域覆盖遮罩
-                // 点击正文区域收起辅助面板，同时阻断点击事件下透，防止误触发双击收藏或滑动
+                // 浮层遮罩拦截层：当辅助面板或字典面板展开时，正文区域覆盖遮罩
+                // 点击正文区域收起面板，同时阻断点击事件下透，防止误触发双击收藏或滑动
                 // 仅覆盖正文区域，不覆盖底部栏，避免拦截底部三个入口或在展开动画期间误触关闭
-                if (showAuxiliaryPanel) {
+                if (showAuxiliaryPanel || showDictionaryPanel) {
                     Box(
                         modifier = Modifier
                             .fillMaxSize()
                             .pointerInput(Unit) {
                                 detectTapGestures(
                                     onTap = {
-                                        AppLogger.interaction("DetailScreen", "ScrimLayer", "Click", "SUCCESS", "点击正文遮罩区域收起辅助面板")
-                                        AppLogger.gesture(null, "DetailScreen", "ScrimLayer", "SINGLE_TAP", "消费点击事件并收起辅助面板")
-                                        showAuxiliaryPanel = false
+                                        activePoemSelection = null
+                                        if (showDictionaryPanel) {
+                                            AppLogger.interaction("DetailScreen", "ScrimLayer", "Click", "SUCCESS", "点击正文遮罩区域收起字典面板")
+                                            showDictionaryPanel = false
+                                        }
+                                        if (showAuxiliaryPanel) {
+                                            AppLogger.interaction("DetailScreen", "ScrimLayer", "Click", "SUCCESS", "点击正文遮罩区域收起辅助面板")
+                                            showAuxiliaryPanel = false
+                                        }
                                     }
                                 )
                             }
@@ -494,6 +1026,9 @@ fun DetailScreen(
             // 底部操作栏：辅助内容三大入口 [注释] [译文] [赏析]，居中纯净
             DetailBottomBar(
                 onToggleAuxiliary = { tab ->
+                    if (showDictionaryPanel) {
+                        showDictionaryPanel = false
+                    }
                     val isClosing = showAuxiliaryPanel && selectedAuxiliaryTab == tab
                     AppLogger.interaction(
                         page = "DetailScreen",
@@ -535,6 +1070,34 @@ fun DetailScreen(
                 selectedTab = selectedAuxiliaryTab,
                 onTabSelected = { selectedAuxiliaryTab = it },
                 isLoading = isAuxiliaryLoading,
+                fontSize = layoutConfig.auxiliaryFontSize,
+                lineHeight = layoutConfig.auxiliaryLineHeight,
+            )
+        }
+
+        // 2.5 独立固定高度在线字典浮层面板（Overlay！绝对悬浮在正文下方，不挤压正文、不改变底层滚动位置）
+        androidx.compose.animation.AnimatedVisibility(
+            visible = showDictionaryPanel,
+            enter = slideInVertically(
+                initialOffsetY = { it },
+                animationSpec = tween(durationMillis = 240),
+            ) + fadeIn(animationSpec = tween(180)),
+            exit = slideOutVertically(
+                targetOffsetY = { it },
+                animationSpec = tween(durationMillis = 200),
+            ) + fadeOut(animationSpec = tween(150)),
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .widthIn(max = 600.dp)
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 8.dp),
+        ) {
+            DictionaryPanel(
+                state = dictionaryUiState,
+                onQuery = { kw -> performDictionaryQuery(kw) },
+                onClose = { showDictionaryPanel = false },
+                fontSize = layoutConfig.auxiliaryFontSize,
+                lineHeight = layoutConfig.auxiliaryLineHeight,
             )
         }
 
@@ -590,6 +1153,97 @@ fun DetailScreen(
         }
     }
 
+    // 诗云选词专属浮动胶囊操作条（纯中式视觉风格，零系统原生菜单，拖动手柄期间隐蔽胶囊）
+    if (!isDraggingHandle) {
+        val isVerticalCapsuleMode = layoutConfig.isVertical && work.genre != Genre.WEN && work.layout != LayoutType.PROSE
+        fun resolveUpdatedHandles(updated: PoemSelectedText): Pair<Rect, Rect>? {
+            if (!updated.isLongPressWithHandles) return null
+            return if (isVerticalCapsuleMode) {
+                val rawLines = work.content.split("\n").map { it.trim() }.filter { it.isNotEmpty() }
+                calculateVerticalHandlePair(charCoordinatesMap, rawLines, updated.startPos, updated.endPos)
+            } else {
+                calculateRegistryHandlePair(layoutRegistry, updated.startPos, updated.endPos)
+            }
+        }
+
+        activePoemSelection?.let { selection ->
+            PoemSelectionActionCapsule(
+                selected = selection,
+                onQueryDictionary = {
+                    val kw = selection.cleanKeyword
+                    activePoemSelection = null
+                    performDictionaryQuery(kw)
+                },
+                onCopy = {
+                    clipboardManager.setText(AnnotatedString(selection.selectedText))
+                    activePoemSelection = null
+                },
+                onShare = {
+                    customShareContent = selection.selectedText
+                    activePoemSelection = null
+                    showShareDialog = true
+                },
+                onSelectWholeClause = {
+                    val whole = PoemTextSelectionHelper.selectWholeClause(selection)
+                    val handles = resolveUpdatedHandles(whole)
+                    val updatedBounds = handles?.let { combineHandleBounds(it.first, it.second) }?.takeIf { it != Rect.Zero }
+                    activePoemSelection = whole.copy(
+                        isLongPressWithHandles = selection.isLongPressWithHandles,
+                        selectionBoundsInWindow = updatedBounds ?: whole.selectionBoundsInWindow,
+                        startHandleRect = handles?.first ?: selection.startHandleRect,
+                        endHandleRect = handles?.second ?: selection.endHandleRect,
+                    )
+                },
+                onShrinkToSingle = {
+                    val single = PoemTextSelectionHelper.shrinkToSingleChar(selection)
+                    val handles = resolveUpdatedHandles(single)
+                    val updatedBounds = handles?.let { combineHandleBounds(it.first, it.second) }?.takeIf { it != Rect.Zero }
+                    activePoemSelection = single.copy(
+                        isLongPressWithHandles = selection.isLongPressWithHandles,
+                        selectionBoundsInWindow = updatedBounds ?: single.selectionBoundsInWindow,
+                        startHandleRect = handles?.first ?: selection.startHandleRect,
+                        endHandleRect = handles?.second ?: selection.endHandleRect,
+                    )
+                },
+                onExpandLeft = {
+                    val expanded = PoemTextSelectionHelper.expandLeft(selection)
+                    val handles = resolveUpdatedHandles(expanded)
+                    activePoemSelection = expanded.copy(
+                        startHandleRect = handles?.first ?: expanded.startHandleRect,
+                        endHandleRect = handles?.second ?: expanded.endHandleRect,
+                    )
+                },
+                onShrinkLeft = {
+                    val shrunk = PoemTextSelectionHelper.shrinkLeft(selection)
+                    val handles = resolveUpdatedHandles(shrunk)
+                    activePoemSelection = shrunk.copy(
+                        startHandleRect = handles?.first ?: shrunk.startHandleRect,
+                        endHandleRect = handles?.second ?: shrunk.endHandleRect,
+                    )
+                },
+                onExpandRight = {
+                    val expanded = PoemTextSelectionHelper.expandRight(selection)
+                    val handles = resolveUpdatedHandles(expanded)
+                    activePoemSelection = expanded.copy(
+                        startHandleRect = handles?.first ?: expanded.startHandleRect,
+                        endHandleRect = handles?.second ?: expanded.endHandleRect,
+                    )
+                },
+                onShrinkRight = {
+                    val shrunk = PoemTextSelectionHelper.shrinkRight(selection)
+                    val handles = resolveUpdatedHandles(shrunk)
+                    activePoemSelection = shrunk.copy(
+                        startHandleRect = handles?.first ?: shrunk.startHandleRect,
+                        endHandleRect = handles?.second ?: shrunk.endHandleRect,
+                    )
+                },
+                onDismiss = {
+                    activePoemSelection = null
+                },
+            )
+        }
+    }
+
     // 呼出个性化阅读版式调节半屏弹窗
     if (showSettingsSheet && onPreferencesChange != null) {
         ReadingSettingsSheet(
@@ -599,6 +1253,26 @@ fun DetailScreen(
             onDismissRequest = { showSettingsSheet = false },
             customFontRepository = customFontRepository,
         )
+    }
+
+    // 呼出作品分享画卷全屏预览弹窗
+    if (showShareDialog) {
+        val shareWork = if (!customShareContent.isNullOrBlank()) {
+            work.copy(content = customShareContent!!)
+        } else {
+            work
+        }
+        com.shi.yun.ui.share.PoemSharePreviewDialog(
+            work = shareWork,
+            preferences = preferences,
+            onDismiss = {
+                showShareDialog = false
+                customShareContent = null
+            },
+            customFontRepository = customFontRepository,
+            isVertical = layoutConfig.isVertical,
+        )
+    }
     }
 }
 
@@ -670,7 +1344,10 @@ private fun DetailBottomBar(
  * 诗词标题与元信息分层排版
  */
 @Composable
-private fun PoemTitleSection(work: Work) {
+private fun PoemTitleSection(
+    work: Work,
+    config: PoemLayoutConfig = PoemLayoutConfig.Default,
+) {
     val (primaryTitle, subtitle) = remember(work) {
         resolveTitleAndSubtitle(work)
     }
@@ -680,10 +1357,14 @@ private fun PoemTitleSection(work: Work) {
         horizontalAlignment = Alignment.CenterHorizontally,
         modifier = Modifier.fillMaxWidth(),
     ) {
-        // 主标题 / 词牌
+        // 主标题 / 词牌 (120% 正文字号联动)
         Text(
             text = primaryTitle,
-            style = MaterialTheme.typography.headlineMedium.copy(fontFamily = activeFont),
+            style = MaterialTheme.typography.headlineMedium.copy(
+                fontFamily = activeFont,
+                fontSize = config.titleFontSize,
+                lineHeight = (config.titleFontSize.value * 1.30f).sp,
+            ),
             color = MaterialTheme.colorScheme.onSurface,
             textAlign = TextAlign.Center,
         )
@@ -691,9 +1372,14 @@ private fun PoemTitleSection(work: Work) {
         // 词题 / 副标题（避免与主标题重复）
         if (!subtitle.isNullOrBlank() && subtitle != primaryTitle) {
             Spacer(modifier = Modifier.height(6.dp))
+            val subFontSize = (config.bodyFontSize.value * DetailTypographyScale.SUBTITLE_RATIO).sp
             Text(
                 text = subtitle,
-                style = MaterialTheme.typography.titleMedium.copy(fontFamily = activeFont),
+                style = MaterialTheme.typography.titleMedium.copy(
+                    fontFamily = activeFont,
+                    fontSize = subFontSize,
+                    lineHeight = (subFontSize.value * 1.35f).sp,
+                ),
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 textAlign = TextAlign.Center,
             )
@@ -701,10 +1387,14 @@ private fun PoemTitleSection(work: Work) {
 
         Spacer(modifier = Modifier.height(10.dp))
 
-        // 作者、朝代与体裁
+        // 作者、朝代与体裁 (80% 正文字号联动)
         Text(
             text = work.formatAuthorDynastyGenre(),
-            style = MaterialTheme.typography.bodySmall.copy(fontFamily = activeFont),
+            style = MaterialTheme.typography.bodySmall.copy(
+                fontFamily = activeFont,
+                fontSize = config.authorFontSize,
+                lineHeight = (config.authorFontSize.value * 1.35f).sp,
+            ),
             color = MaterialTheme.colorScheme.outline,
             textAlign = TextAlign.Center,
         )
@@ -789,7 +1479,8 @@ private fun PoemPrefaceSection(
  * 3. 绝句验证 4 行后分两联；
  * 4. 律诗验证 8 行后分四联（首联、颔联、颈联、尾联）；
  * 5. 宋词若有明确 \n\n 则按分阕留白，否则安全保留原本行序与行距，绝不猜测切阕；
- * 6. 全面接入 PoemLayoutConfig 参数，支持字号、行距、字距、字重与边距。
+ * 6. 全面接入 PoemLayoutConfig 参数，支持字号、行距、字距、字重与边距；
+ * 7. 纯诗云自定义点按/长按选词，完全屏蔽系统原生菜单，排版零位移。
  */
 @Composable
 private fun PoemContentLayout(
@@ -797,6 +1488,11 @@ private fun PoemContentLayout(
     config: PoemLayoutConfig = PoemLayoutConfig.Default,
     contentStatus: DetailContentStatus = DetailContentStatus.SUCCESS,
     onRetryLoad: (() -> Unit)? = null,
+    activeSelection: PoemSelectedText? = null,
+    onSelectText: (PoemSelectedText) -> Unit = {},
+    onClearSelection: () -> Unit = {},
+    layoutRegistry: PoemTextLayoutRegistry? = null,
+    charCoordinatesMap: MutableMap<Pair<Int, Int>, LayoutCoordinates>? = null,
     modifier: Modifier = Modifier,
 ) {
     val activeFont = config.fontFamily ?: LocalAppFontFamily.current
@@ -892,6 +1588,21 @@ private fun PoemContentLayout(
     }
 
     val rawContent = work.content
+
+    // 0. 竖排阅读分支：文字自右向左逐列排布，支持水平平滑滑动与字词智能识别
+    if (config.isVertical) {
+        VerticalPoemReadingLayout(
+            work = work,
+            config = config,
+            activeSelection = activeSelection,
+            onSelectText = onSelectText,
+            onClearSelection = onClearSelection,
+            charCoordinatesMap = charCoordinatesMap ?: remember { mutableMapOf() },
+            modifier = modifier,
+        )
+        return
+    }
+
     val isProse = work.genre == Genre.WEN || work.layout == LayoutType.PROSE
 
     // 1. 古文散文排版分支：自然段首行缩进两字符，左右两端对齐，末行自然左对齐，段落间应用 paragraphSpacing
@@ -920,15 +1631,22 @@ private fun PoemContentLayout(
             horizontalAlignment = Alignment.Start,
             verticalArrangement = Arrangement.spacedBy(config.paragraphSpacing),
         ) {
-            paragraphs.forEach { rawParagraph ->
+            paragraphs.forEachIndexed { pIdx, rawParagraph ->
                 val cleanParagraph = rawParagraph.trim()
                     .removePrefix("　　")
                     .removePrefix("  ")
-                Text(
+                SelectablePoemLineText(
                     text = cleanParagraph,
-                    style = textStyle,
-                    color = textColor,
+                    lineIndex = pIdx,
+                    textStyle = textStyle,
+                    textColor = textColor,
                     textAlign = TextAlign.Justify,
+                    activeSelection = activeSelection,
+                    onSelectText = onSelectText,
+                    onClearSelection = onClearSelection,
+                    layoutRegistry = layoutRegistry,
+                    softWrap = true,
+                    maxLines = Int.MAX_VALUE,
                     modifier = Modifier.fillMaxWidth(),
                 )
             }
@@ -951,9 +1669,19 @@ private fun PoemContentLayout(
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.spacedBy(config.stanzaSpacing),
                 ) {
-                    stanzas.forEach { stanza ->
+                    stanzas.forEachIndexed { sIdx, stanza ->
                         val lines = stanza.split("\n").map { it.trim() }.filter { it.isNotEmpty() }
-                        PoemLineGroup(lines = lines, config = config, textMeasurer = textMeasurer, maxWidthPx = maxWidthPx)
+                        PoemLineGroup(
+                            lines = lines,
+                            baseLineIndex = sIdx * 100,
+                            config = config,
+                            textMeasurer = textMeasurer,
+                            maxWidthPx = maxWidthPx,
+                            activeSelection = activeSelection,
+                            onSelectText = onSelectText,
+                            onClearSelection = onClearSelection,
+                            layoutRegistry = layoutRegistry,
+                        )
                     }
                 }
                 return@BoxWithConstraints
@@ -965,7 +1693,17 @@ private fun PoemContentLayout(
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(config.lineSpacing),
             ) {
-                PoemLineGroup(lines = lines, config = config, textMeasurer = textMeasurer, maxWidthPx = maxWidthPx)
+                PoemLineGroup(
+                    lines = lines,
+                    baseLineIndex = 0,
+                    config = config,
+                    textMeasurer = textMeasurer,
+                    maxWidthPx = maxWidthPx,
+                    activeSelection = activeSelection,
+                    onSelectText = onSelectText,
+                    onClearSelection = onClearSelection,
+                    layoutRegistry = layoutRegistry,
+                )
             }
             return@BoxWithConstraints
         }
@@ -980,8 +1718,28 @@ private fun PoemContentLayout(
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(config.coupletSpacing),
             ) {
-                PoemLineGroup(lines = lines.subList(0, 2), config = config, textMeasurer = textMeasurer, maxWidthPx = maxWidthPx)
-                PoemLineGroup(lines = lines.subList(2, 4), config = config, textMeasurer = textMeasurer, maxWidthPx = maxWidthPx)
+                PoemLineGroup(
+                    lines = lines.subList(0, 2),
+                    baseLineIndex = 0,
+                    config = config,
+                    textMeasurer = textMeasurer,
+                    maxWidthPx = maxWidthPx,
+                    activeSelection = activeSelection,
+                    onSelectText = onSelectText,
+                    onClearSelection = onClearSelection,
+                    layoutRegistry = layoutRegistry,
+                )
+                PoemLineGroup(
+                    lines = lines.subList(2, 4),
+                    baseLineIndex = 10,
+                    config = config,
+                    textMeasurer = textMeasurer,
+                    maxWidthPx = maxWidthPx,
+                    activeSelection = activeSelection,
+                    onSelectText = onSelectText,
+                    onClearSelection = onClearSelection,
+                    layoutRegistry = layoutRegistry,
+                )
             }
             return@BoxWithConstraints
         }
@@ -993,10 +1751,10 @@ private fun PoemContentLayout(
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(config.coupletSpacing),
             ) {
-                PoemLineGroup(lines = lines.subList(0, 2), config = config, textMeasurer = textMeasurer, maxWidthPx = maxWidthPx) // 首联
-                PoemLineGroup(lines = lines.subList(2, 4), config = config, textMeasurer = textMeasurer, maxWidthPx = maxWidthPx) // 颔联
-                PoemLineGroup(lines = lines.subList(4, 6), config = config, textMeasurer = textMeasurer, maxWidthPx = maxWidthPx) // 颈联
-                PoemLineGroup(lines = lines.subList(6, 8), config = config, textMeasurer = textMeasurer, maxWidthPx = maxWidthPx) // 尾联
+                PoemLineGroup(lines = lines.subList(0, 2), baseLineIndex = 0, config = config, textMeasurer = textMeasurer, maxWidthPx = maxWidthPx, activeSelection = activeSelection, onSelectText = onSelectText, onClearSelection = onClearSelection, layoutRegistry = layoutRegistry) // 首联
+                PoemLineGroup(lines = lines.subList(2, 4), baseLineIndex = 10, config = config, textMeasurer = textMeasurer, maxWidthPx = maxWidthPx, activeSelection = activeSelection, onSelectText = onSelectText, onClearSelection = onClearSelection, layoutRegistry = layoutRegistry) // 颔联
+                PoemLineGroup(lines = lines.subList(4, 6), baseLineIndex = 20, config = config, textMeasurer = textMeasurer, maxWidthPx = maxWidthPx, activeSelection = activeSelection, onSelectText = onSelectText, onClearSelection = onClearSelection, layoutRegistry = layoutRegistry) // 颈联
+                PoemLineGroup(lines = lines.subList(6, 8), baseLineIndex = 30, config = config, textMeasurer = textMeasurer, maxWidthPx = maxWidthPx, activeSelection = activeSelection, onSelectText = onSelectText, onClearSelection = onClearSelection, layoutRegistry = layoutRegistry) // 尾联
             }
             return@BoxWithConstraints
         }
@@ -1009,9 +1767,19 @@ private fun PoemContentLayout(
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(config.paragraphSpacing),
             ) {
-                sections.forEach { section ->
+                sections.forEachIndexed { sIdx, section ->
                     val sectionLines = section.split("\n").map { it.trim() }.filter { it.isNotEmpty() }
-                    PoemLineGroup(lines = sectionLines, config = config, textMeasurer = textMeasurer, maxWidthPx = maxWidthPx)
+                    PoemLineGroup(
+                        lines = sectionLines,
+                        baseLineIndex = sIdx * 100,
+                        config = config,
+                        textMeasurer = textMeasurer,
+                        maxWidthPx = maxWidthPx,
+                        activeSelection = activeSelection,
+                        onSelectText = onSelectText,
+                        onClearSelection = onClearSelection,
+                        layoutRegistry = layoutRegistry,
+                    )
                 }
             }
             return@BoxWithConstraints
@@ -1022,7 +1790,17 @@ private fun PoemContentLayout(
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(config.lineSpacing),
         ) {
-            PoemLineGroup(lines = lines, config = config, textMeasurer = textMeasurer, maxWidthPx = maxWidthPx)
+            PoemLineGroup(
+                lines = lines,
+                baseLineIndex = 0,
+                config = config,
+                textMeasurer = textMeasurer,
+                maxWidthPx = maxWidthPx,
+                activeSelection = activeSelection,
+                onSelectText = onSelectText,
+                onClearSelection = onClearSelection,
+                layoutRegistry = layoutRegistry,
+            )
         }
     }
 }
@@ -1033,9 +1811,14 @@ private fun PoemContentLayout(
 @Composable
 private fun PoemLineGroup(
     lines: List<String>,
+    baseLineIndex: Int = 0,
     config: PoemLayoutConfig = PoemLayoutConfig.Default,
     textMeasurer: TextMeasurer,
     maxWidthPx: Float,
+    activeSelection: PoemSelectedText? = null,
+    onSelectText: (PoemSelectedText) -> Unit = {},
+    onClearSelection: () -> Unit = {},
+    layoutRegistry: PoemTextLayoutRegistry? = null,
     modifier: Modifier = Modifier,
 ) {
     val baseStyle = MaterialTheme.typography.bodyLarge
@@ -1081,15 +1864,346 @@ private fun PoemLineGroup(
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(config.lineSpacing),
     ) {
-        formattedLines.forEach { line ->
-            Text(
+        formattedLines.forEachIndexed { idx, line ->
+            SelectablePoemLineText(
                 text = line,
-                style = textStyle,
-                color = textColor,
+                lineIndex = baseLineIndex + idx,
+                textStyle = textStyle,
+                textColor = textColor,
                 textAlign = TextAlign.Center,
+                activeSelection = activeSelection,
+                onSelectText = onSelectText,
+                onClearSelection = onClearSelection,
+                layoutRegistry = layoutRegistry,
                 softWrap = false,
                 maxLines = 1,
             )
+        }
+    }
+}
+
+/**
+ * 支持长按智能分词选取与正常点按阅读的诗词单行/段落文本组件
+ *
+ * 核心特性：
+ * 1. 杜绝 Android 系统原生 ActionMode 文本菜单混入；
+ * 2. 普通点按（Tap）仅用于正常阅读及清除既有选区，绝不建立文字选区或弹出操作菜单；
+ * 3. 长按（Long Press）由触点坐标精准映射至对应字词（通过 PoemTextSelectionHelper.findInitialSelection）并呼出选择手柄与操作胶囊；
+ * 4. 选中时使用 SpanStyle 仅替换背景，完全不修改文字、字符宽度或字重，实现绝对【排版零位移】。
+ */
+@Composable
+private fun SelectablePoemLineText(
+    text: String,
+    lineIndex: Int,
+    textStyle: TextStyle,
+    textColor: Color,
+    textAlign: TextAlign,
+    activeSelection: PoemSelectedText?,
+    onSelectText: (PoemSelectedText) -> Unit,
+    onClearSelection: () -> Unit,
+    layoutRegistry: PoemTextLayoutRegistry? = null,
+    modifier: Modifier = Modifier,
+    softWrap: Boolean = false,
+    maxLines: Int = 1,
+) {
+    var textLayoutResult by remember { mutableStateOf<TextLayoutResult?>(null) }
+    var textCoordinates by remember { mutableStateOf<LayoutCoordinates?>(null) }
+
+    DisposableEffect(lineIndex) {
+        onDispose {
+            layoutRegistry?.unregister(lineIndex)
+        }
+    }
+
+    val highlightColor = MaterialTheme.colorScheme.tertiary
+
+    val annotatedString = remember(text, activeSelection, highlightColor) {
+        if (activeSelection == null || text.isEmpty()) {
+            AnnotatedString(text)
+        } else {
+            if (lineIndex < activeSelection.startLineIndex || lineIndex > activeSelection.endLineIndex) {
+                AnnotatedString(text)
+            } else {
+                val s = if (lineIndex == activeSelection.startLineIndex) {
+                    activeSelection.startCharIndex.coerceIn(0, text.length)
+                } else {
+                    0
+                }
+                val e = if (lineIndex == activeSelection.endLineIndex) {
+                    activeSelection.endCharIndex.coerceIn(s, text.length)
+                } else {
+                    text.length
+                }
+                buildAnnotatedString {
+                    if (s > 0) {
+                        append(text.substring(0, s))
+                    }
+                    if (s < e) {
+                        withStyle(
+                            SpanStyle(
+                                background = highlightColor.copy(alpha = 0.24f),
+                            )
+                        ) {
+                            append(text.substring(s, e))
+                        }
+                    }
+                    if (e < text.length) {
+                        append(text.substring(e))
+                    }
+                }
+            }
+        }
+    }
+
+    Text(
+        text = annotatedString,
+        style = textStyle,
+        color = textColor,
+        textAlign = textAlign,
+        softWrap = softWrap,
+        maxLines = maxLines,
+        onTextLayout = {
+            textLayoutResult = it
+            val coords = textCoordinates
+            if (coords != null && coords.isAttached) {
+                layoutRegistry?.register(lineIndex, text, it, coords)
+            }
+        },
+        modifier = modifier
+            .onGloballyPositioned {
+                textCoordinates = it
+                val layout = textLayoutResult
+                if (layout != null && it.isAttached) {
+                    layoutRegistry?.register(lineIndex, text, layout, it)
+                }
+            }
+            .pointerInput(text, lineIndex) {
+                detectPoemLongPressOnly(
+                    onLongPress = { touchOffset ->
+                        val layout = textLayoutResult ?: return@detectPoemLongPressOnly
+                        val coords = textCoordinates ?: return@detectPoemLongPressOnly
+                        if (!coords.isAttached || text.isEmpty()) return@detectPoemLongPressOnly
+
+                        val charOffset = layout.getOffsetForPosition(touchOffset)
+                        val clampedOffset = charOffset.coerceIn(0, text.length - 1)
+                        val charBox = layout.getBoundingBox(clampedOffset)
+                        val hitTolerance = 10.dp.toPx()
+                        if (touchOffset.x < charBox.left - hitTolerance ||
+                            touchOffset.x > charBox.right + hitTolerance ||
+                            touchOffset.y < charBox.top - hitTolerance ||
+                            touchOffset.y > charBox.bottom + hitTolerance
+                        ) {
+                            return@detectPoemLongPressOnly
+                        }
+
+                        val boundsCalc: (Int, Int) -> Rect = { s, e ->
+                            calculateSelectionWindowBounds(layout, coords, s, e)
+                        }
+                        val handleCalc: (Int, Int) -> Pair<Rect, Rect> = { s, e ->
+                            calculateSelectionHandleRects(layout, coords, s, e)
+                        }
+                        // 长按：isLongPressWithHandles = true，弹出选择拉手与操作菜单
+                        val sel = PoemTextSelectionHelper.findInitialSelection(
+                            line = text,
+                            lineIndex = lineIndex,
+                            rawCharIndex = clampedOffset,
+                            boundsProvider = boundsCalc,
+                            isLongPressWithHandles = true,
+                            handleRectProvider = handleCalc,
+                        )
+                        if (sel != null) {
+                            onSelectText(sel)
+                        } else {
+                            onClearSelection()
+                        }
+                    }
+                )
+            }
+    )
+}
+
+/**
+ * 仅监听长按手势，绝不消费普通点击的按下/抬起事件，
+ * 确保外层容器的双击收藏（onDoubleTap）、轻触取消选区（onTap）及滚动手势在任意位置均可正常响应；
+ * 仅当长按真正触发时消费后续抬起事件，防止松手时误取消刚创建的选区。
+ */
+private suspend fun PointerInputScope.detectPoemLongPressOnly(
+    onLongPress: (Offset) -> Unit,
+) {
+    awaitEachGesture {
+        val down = awaitFirstDown(requireUnconsumed = true)
+        val longPressTimeout = viewConfiguration.longPressTimeoutMillis
+        val earlyExit = withTimeoutOrNull(longPressTimeout) {
+            while (true) {
+                val event = awaitPointerEvent(PointerEventPass.Main)
+                val change = event.changes.firstOrNull { it.id == down.id }
+                if (change == null || !change.pressed || change.isConsumed) {
+                    return@withTimeoutOrNull true
+                }
+                if ((change.position - down.position).getDistance() > viewConfiguration.touchSlop) {
+                    return@withTimeoutOrNull true
+                }
+            }
+            @Suppress("UNREACHABLE_CODE")
+            true
+        }
+        if (earlyExit == null) {
+            onLongPress(down.position)
+            while (true) {
+                val event = awaitPointerEvent(PointerEventPass.Main)
+                val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                change.consume()
+                if (!change.pressed) break
+            }
+        }
+    }
+}
+
+/**
+ * 根据 TextLayoutResult 与全局坐标系，计算选中文本在全局窗口中的精确像素外接矩形
+ */
+private fun calculateSelectionWindowBounds(
+    layout: TextLayoutResult,
+    coordinates: LayoutCoordinates,
+    start: Int,
+    end: Int,
+): Rect {
+    if (!coordinates.isAttached || layout.layoutInput.text.isEmpty()) return Rect.Zero
+    val s = start.coerceIn(0, layout.layoutInput.text.length - 1)
+    val e = (end - 1).coerceIn(s, layout.layoutInput.text.length - 1)
+    val startBox = layout.getBoundingBox(s)
+    val endBox = layout.getBoundingBox(e)
+    val localRect = Rect(
+        left = minOf(startBox.left, endBox.left),
+        top = minOf(startBox.top, endBox.top),
+        right = maxOf(startBox.right, endBox.right),
+        bottom = maxOf(startBox.bottom, endBox.bottom),
+    )
+    val topLeftInWindow = coordinates.localToWindow(localRect.topLeft)
+    val bottomRightInWindow = coordinates.localToWindow(localRect.bottomRight)
+    return Rect(topLeft = topLeftInWindow, bottomRight = bottomRightInWindow)
+}
+
+/**
+ * 竖排阅读排版组件：古典从右向左逐列排布，字自上而下，支持水平滑动与长按字词识别（普通点按不触发选词菜单）
+ */
+@Composable
+private fun VerticalPoemReadingLayout(
+    work: Work,
+    config: PoemLayoutConfig,
+    activeSelection: PoemSelectedText? = null,
+    onSelectText: (PoemSelectedText) -> Unit = {},
+    onClearSelection: () -> Unit = {},
+    charCoordinatesMap: MutableMap<Pair<Int, Int>, LayoutCoordinates> = remember { mutableMapOf() },
+    modifier: Modifier = Modifier,
+) {
+    val activeFont = config.fontFamily ?: LocalAppFontFamily.current
+    val rawLines = work.content.split("\n").map { it.trim() }.filter { it.isNotEmpty() }
+    val textColor = config.textColor ?: MaterialTheme.colorScheme.onSurface
+    val scrollState = rememberScrollState()
+    val highlightColor = MaterialTheme.colorScheme.tertiary
+
+    Box(
+        modifier = modifier.fillMaxWidth(),
+        contentAlignment = Alignment.Center,
+    ) {
+        Row(
+            modifier = Modifier
+                .horizontalScroll(scrollState, reverseScrolling = true)
+                .padding(vertical = 12.dp, horizontal = 16.dp),
+            horizontalArrangement = Arrangement.spacedBy(config.coupletSpacing),
+            verticalAlignment = Alignment.Top,
+        ) {
+            // 从右向左排布：反转行序后放入 Row，出句位于最右侧
+            rawLines.reversed().forEachIndexed { reversedIdx, line ->
+                val lineIndex = rawLines.size - 1 - reversedIdx
+                val boundsCalc: (Int, Int) -> Rect = { start, end ->
+                    val s = start.coerceIn(0, line.length - 1)
+                    val e = (end - 1).coerceIn(s, line.length - 1)
+                    val firstCoords = charCoordinatesMap[Pair(lineIndex, s)]
+                    val lastCoords = charCoordinatesMap[Pair(lineIndex, e)]
+                    if (firstCoords != null && lastCoords != null && firstCoords.isAttached && lastCoords.isAttached) {
+                        val b1 = firstCoords.boundsInWindow()
+                        val b2 = lastCoords.boundsInWindow()
+                        Rect(
+                            left = minOf(b1.left, b2.left),
+                            top = minOf(b1.top, b2.top),
+                            right = maxOf(b1.right, b2.right),
+                            bottom = maxOf(b1.bottom, b2.bottom),
+                        )
+                    } else {
+                        Rect.Zero
+                    }
+                }
+                val handleCalc: (Int, Int) -> Pair<Rect, Rect> = { start, end ->
+                    val s = start.coerceIn(0, line.length - 1)
+                    val e = (end - 1).coerceIn(s, line.length - 1)
+                    val firstCoords = charCoordinatesMap[Pair(lineIndex, s)]
+                    val lastCoords = charCoordinatesMap[Pair(lineIndex, e)]
+                    val startRect = if (firstCoords != null && firstCoords.isAttached) {
+                        val b = firstCoords.boundsInWindow()
+                        Rect(left = b.left, top = b.top, right = b.right, bottom = b.top)
+                    } else Rect.Zero
+                    val endRect = if (lastCoords != null && lastCoords.isAttached) {
+                        val b = lastCoords.boundsInWindow()
+                        Rect(left = b.left, top = b.bottom, right = b.right, bottom = b.bottom)
+                    } else Rect.Zero
+                    Pair(startRect, endRect)
+                }
+
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(config.lineSpacing / 3),
+                ) {
+                    line.forEachIndexed { charIdx, char ->
+                        val isCharSelected = activeSelection?.isCharSelected(lineIndex, charIdx) == true
+
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(3.dp))
+                                .drawBehind {
+                                    if (isCharSelected) {
+                                        drawRect(color = highlightColor.copy(alpha = 0.24f))
+                                    }
+                                }
+                                .onGloballyPositioned { coords ->
+                                    charCoordinatesMap[Pair(lineIndex, charIdx)] = coords
+                                }
+                                .pointerInput(line, lineIndex, charIdx) {
+                                    detectPoemLongPressOnly(
+                                        onLongPress = {
+                                            // 长按：isLongPressWithHandles = true
+                                            val sel = PoemTextSelectionHelper.findInitialSelection(
+                                                line = line,
+                                                lineIndex = lineIndex,
+                                                rawCharIndex = charIdx,
+                                                boundsProvider = boundsCalc,
+                                                isLongPressWithHandles = true,
+                                                handleRectProvider = handleCalc,
+                                            )
+                                            if (sel != null) {
+                                                onSelectText(sel)
+                                            } else {
+                                                onClearSelection()
+                                            }
+                                        }
+                                    )
+                                },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                text = char.toString(),
+                                style = MaterialTheme.typography.bodyLarge.copy(
+                                    fontSize = config.bodyFontSize,
+                                    fontFamily = activeFont,
+                                    fontWeight = config.fontWeight,
+                                ),
+                                color = textColor,
+                            )
+                        }
+                    }
+                }
+            }
         }
     }
 }
@@ -1258,66 +2372,6 @@ private fun FavoriteHeartIcon(
 }
 
 /**
- * 选本翻页极简左箭头
- */
-@Composable
-private fun SmallArrowLeftIcon(
-    tint: Color,
-    modifier: Modifier = Modifier,
-) {
-    Canvas(modifier = modifier.size(16.dp)) {
-        val stroke = 1.8.dp.toPx()
-        val w = size.width
-        val h = size.height
-
-        drawLine(
-            color = tint,
-            start = Offset(w * 0.65f, h * 0.2f),
-            end = Offset(w * 0.35f, h * 0.5f),
-            strokeWidth = stroke,
-            cap = StrokeCap.Round,
-        )
-        drawLine(
-            color = tint,
-            start = Offset(w * 0.35f, h * 0.5f),
-            end = Offset(w * 0.65f, h * 0.8f),
-            strokeWidth = stroke,
-            cap = StrokeCap.Round,
-        )
-    }
-}
-
-/**
- * 选本翻页极简右箭头
- */
-@Composable
-private fun SmallArrowRightIcon(
-    tint: Color,
-    modifier: Modifier = Modifier,
-) {
-    Canvas(modifier = modifier.size(16.dp)) {
-        val stroke = 1.8.dp.toPx()
-        val w = size.width
-        val h = size.height
-
-        drawLine(
-            color = tint,
-            start = Offset(w * 0.35f, h * 0.2f),
-            end = Offset(w * 0.65f, h * 0.5f),
-            strokeWidth = stroke,
-            cap = StrokeCap.Round,
-        )
-        drawLine(
-            color = tint,
-            start = Offset(w * 0.65f, h * 0.5f),
-            end = Offset(w * 0.35f, h * 0.8f),
-            strokeWidth = stroke,
-            cap = StrokeCap.Round,
-        )
-    }
-}
-
-/**
  * 辅助内容展示标签枚举
  */
 enum class AuxiliaryTab(val displayName: String, val shortName: String) {
@@ -1342,6 +2396,8 @@ fun AuxiliaryContentPanel(
     selectedTab: AuxiliaryTab,
     onTabSelected: (AuxiliaryTab) -> Unit,
     isLoading: Boolean = false,
+    fontSize: TextUnit = 14.sp,
+    lineHeight: TextUnit = 22.sp,
     onClose: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
@@ -1455,7 +2511,7 @@ fun AuxiliaryContentPanel(
             // 内部横向滑动与纵向滚动协调容器：HorizontalPager 支持手势左右滑动切换标签；
             // 内部每个页面独立 LazyColumn 支持自然顶部/底部 Stretch Overscroll 回弹
             if (isLoading && auxiliary == null) {
-                EmptyAuxiliaryContent(message = "解析辅助内容中…", fontFamily = activeFont)
+                EmptyAuxiliaryContent(message = "解析辅助内容中…", fontFamily = activeFont, fontSize = fontSize)
             } else {
                 HorizontalPager(
                     state = pagerState,
@@ -1477,7 +2533,7 @@ fun AuxiliaryContentPanel(
                                 val annotations = auxiliary?.annotations
                                 if (annotations.isNullOrEmpty()) {
                                     item {
-                                        EmptyAuxiliaryContent(message = "暂无相关内容", fontFamily = activeFont)
+                                        EmptyAuxiliaryContent(message = "暂无相关内容", fontFamily = activeFont, fontSize = fontSize)
                                     }
                                 } else {
                                     items(
@@ -1487,6 +2543,8 @@ fun AuxiliaryContentPanel(
                                         AnnotationItemRow(
                                             item = item,
                                             fontFamily = activeFont,
+                                            fontSize = fontSize,
+                                            lineHeight = lineHeight,
                                         )
                                     }
                                 }
@@ -1495,7 +2553,7 @@ fun AuxiliaryContentPanel(
                                 val translation = auxiliary?.translation?.trim()?.takeIf { it.isNotEmpty() }
                                 if (translation == null) {
                                     item {
-                                        EmptyAuxiliaryContent(message = "暂无相关内容", fontFamily = activeFont)
+                                        EmptyAuxiliaryContent(message = "暂无相关内容", fontFamily = activeFont, fontSize = fontSize)
                                     }
                                 } else {
                                     val paragraphs = translation.split("\n").map { it.trim() }.filter { it.isNotEmpty() }
@@ -1504,8 +2562,8 @@ fun AuxiliaryContentPanel(
                                             text = paragraph,
                                             style = MaterialTheme.typography.bodyMedium.copy(
                                                 fontFamily = activeFont,
-                                                fontSize = 14.sp,
-                                                lineHeight = 24.sp,
+                                                fontSize = fontSize,
+                                                lineHeight = lineHeight,
                                                 letterSpacing = 0.3.sp,
                                             ),
                                             color = MaterialTheme.colorScheme.onSurface,
@@ -1519,7 +2577,7 @@ fun AuxiliaryContentPanel(
                                 val appreciation = auxiliary?.appreciation?.trim()?.takeIf { it.isNotEmpty() }
                                 if (appreciation == null) {
                                     item {
-                                        EmptyAuxiliaryContent(message = "暂无相关内容", fontFamily = activeFont)
+                                        EmptyAuxiliaryContent(message = "暂无相关内容", fontFamily = activeFont, fontSize = fontSize)
                                     }
                                 } else {
                                     val paragraphs = appreciation.split("\n").map { it.trim() }.filter { it.isNotEmpty() }
@@ -1528,8 +2586,8 @@ fun AuxiliaryContentPanel(
                                             text = paragraph,
                                             style = MaterialTheme.typography.bodyMedium.copy(
                                                 fontFamily = activeFont,
-                                                fontSize = 14.sp,
-                                                lineHeight = 24.sp,
+                                                fontSize = fontSize,
+                                                lineHeight = lineHeight,
                                                 letterSpacing = 0.3.sp,
                                             ),
                                             color = MaterialTheme.colorScheme.onSurface,
@@ -1548,12 +2606,14 @@ fun AuxiliaryContentPanel(
 }
 
 /**
- * 单条注释排版渲染（移除所有来源与底本文字展示）
+ * 单条注释排版渲染（移除所有来源与底本文字展示，正文70%联动）
  */
 @Composable
 private fun AnnotationItemRow(
     item: AnnotationItem,
     fontFamily: FontFamily?,
+    fontSize: TextUnit = 14.sp,
+    lineHeight: TextUnit = 22.sp,
     modifier: Modifier = Modifier,
 ) {
     Row(
@@ -1566,8 +2626,8 @@ private fun AnnotationItemRow(
             style = MaterialTheme.typography.bodyMedium.copy(
                 fontFamily = fontFamily,
                 fontWeight = FontWeight.Bold,
-                fontSize = 14.sp,
-                lineHeight = 22.sp,
+                fontSize = fontSize,
+                lineHeight = lineHeight,
             ),
             color = MaterialTheme.colorScheme.primary,
         )
@@ -1581,7 +2641,7 @@ private fun AnnotationItemRow(
                     style = MaterialTheme.typography.bodyMedium.copy(
                         fontFamily = fontFamily,
                         fontWeight = FontWeight.Bold,
-                        fontSize = 14.sp,
+                        fontSize = fontSize,
                     ),
                     color = MaterialTheme.colorScheme.onSurface,
                 )
@@ -1590,7 +2650,7 @@ private fun AnnotationItemRow(
                         text = "(${item.phonetic})",
                         style = MaterialTheme.typography.bodySmall.copy(
                             fontFamily = fontFamily,
-                            fontSize = 13.sp,
+                            fontSize = (fontSize.value * 0.9f).sp,
                         ),
                         color = MaterialTheme.colorScheme.primary,
                         modifier = Modifier.padding(start = 4.dp),
@@ -1602,8 +2662,8 @@ private fun AnnotationItemRow(
                 text = item.note,
                 style = MaterialTheme.typography.bodyMedium.copy(
                     fontFamily = fontFamily,
-                    fontSize = 14.sp,
-                    lineHeight = 22.sp,
+                    fontSize = fontSize,
+                    lineHeight = lineHeight,
                 ),
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -1618,6 +2678,7 @@ private fun AnnotationItemRow(
 private fun EmptyAuxiliaryContent(
     message: String = "暂无相关内容",
     fontFamily: FontFamily? = null,
+    fontSize: TextUnit = 14.sp,
     modifier: Modifier = Modifier,
 ) {
     Box(
@@ -1630,7 +2691,7 @@ private fun EmptyAuxiliaryContent(
             text = message,
             style = MaterialTheme.typography.bodyMedium.copy(
                 fontFamily = fontFamily,
-                fontSize = 14.sp,
+                fontSize = fontSize,
                 letterSpacing = 0.5.sp,
             ),
             color = MaterialTheme.colorScheme.outline.copy(alpha = 0.65f),

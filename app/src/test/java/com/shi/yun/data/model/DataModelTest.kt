@@ -227,21 +227,21 @@ class DataModelTest {
             genre = Genre.POEM, content = "正文", excerpt = "摘录"
         )
         assertEquals("〔唐〕李白", fullWork.formatAuthorDynasty())
-        assertEquals("〔唐〕李白  ·  诗", fullWork.formatAuthorDynastyGenre())
+        assertEquals("〔唐〕李白 · 诗", fullWork.formatAuthorDynastyGenre())
 
         val authorOnlyWork = Work(
             id = "2", title = "诗", author = "佚名", dynasty = "",
             genre = Genre.POEM, content = "正文", excerpt = "摘录"
         )
         assertEquals("佚名", authorOnlyWork.formatAuthorDynasty())
-        assertEquals("佚名  ·  诗", authorOnlyWork.formatAuthorDynastyGenre())
+        assertEquals("佚名 · 诗", authorOnlyWork.formatAuthorDynastyGenre())
 
         val dynastyOnlyWork = Work(
             id = "3", title = "诗", author = "", dynasty = "宋",
             genre = Genre.CI, content = "正文", excerpt = "摘录"
         )
         assertEquals("〔宋〕", dynastyOnlyWork.formatAuthorDynasty())
-        assertEquals("〔宋〕  ·  词", dynastyOnlyWork.formatAuthorDynastyGenre())
+        assertEquals("〔宋〕 · 词", dynastyOnlyWork.formatAuthorDynastyGenre())
 
         val emptyWork = Work(
             id = "4", title = "古诗", author = "  ", dynasty = "",

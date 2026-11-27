@@ -54,6 +54,18 @@ data class VerticalLayoutInput(
     val paddingBottomPx: Float = 48f,               // 落款底部留白（px）
     val filterPunctuation: Boolean = true,          // 是否过滤正文中的横排标点符号（优先纯汉字古典排版）
     val typeface: Typeface? = null,                 // 绘制字体（可选）
+    val includeSeal: Boolean = true,                // 是否在落款作者下方包含传统朱红印章
+)
+
+/**
+ * 竖排落款印章在 Canvas 上的排版绝对坐标数据载体
+ */
+data class VerticalSealInfo(
+    val x: Float,                      // 印章左上角 X 坐标
+    val y: Float,                      // 印章左上角 Y 坐标
+    val width: Float,                  // 印章长方形宽度
+    val height: Float,                 // 印章长方形高度
+    val size: Float = width,           // 兼容旧属性
 )
 
 /**
@@ -66,6 +78,7 @@ data class VerticalLayoutResult(
     val offsetX: Float = 0f,                        // 兼容偏移量
     val offsetY: Float = 0f,
     val fontSizePx: Float,                          // 实际采用的正文字号
+    val sealInfo: VerticalSealInfo? = null,         // 落款专属诗云朱红印章位置信息
 )
 
 /**
@@ -143,10 +156,10 @@ object VerticalLayoutEngine {
         val baseLineSpacing = input.lineSpacingPx * (currentFontSize / input.baseFontSizePx)
         val estimatedPoemHeight = maxCharsInPoem * (currentFontSize * 1.15f) + (maxCharsInPoem - 1) * baseLineSpacing
 
+        // 正文字号在极长诗句高度溢出时平滑自适应缩放；落款字号保持独立，绝不因正文句长无故缩得很小
         if (estimatedPoemHeight > maxAllowedPoemHeight && maxAllowedPoemHeight > 0f) {
             val scaleFactor = (maxAllowedPoemHeight / estimatedPoemHeight).coerceIn(0.68f, 1.0f)
             currentFontSize *= scaleFactor
-            currentAttributionFontSize *= scaleFactor
         }
 
         val effectiveLineSpacing = input.lineSpacingPx * (currentFontSize / input.baseFontSizePx)
@@ -197,6 +210,7 @@ object VerticalLayoutEngine {
         }
 
         // 5. 落款排版：以左下角为起点附近向上排列，底端下齐，绝不与正文混排
+        var computedSealInfo: VerticalSealInfo? = null
         // 结构化提取作品名与作者（若传入结构化字段则优先使用；否则从 attribution 中解析）
         val (rawTitle, rawAuthor) = when {
             input.attributionTitle.isNotEmpty() || input.attributionAuthor.isNotEmpty() -> {
@@ -232,26 +246,41 @@ object VerticalLayoutEngine {
         if (cleanTitle.isNotEmpty() || cleanAuthor.isNotEmpty()) {
             val titleCount = cleanTitle.length
             val authorCount = cleanAuthor.length
+            val hasBoth = titleCount > 0 && authorCount > 0
 
             val effectiveAttrLineSpacing = input.attrLineSpacingPx * (currentAttributionFontSize / input.attributionFontSizePx)
-            val effectiveTitleAuthorGap = input.attrTitleAuthorGapPx * (currentAttributionFontSize / input.attributionFontSizePx)
+            // 作品名与作者之间的分隔点「·」间距：自然适中，不挤压也不过大
+            val separatorGap = effectiveAttrLineSpacing * 2.2f
 
             val titleHeight = if (titleCount > 0) titleCount * attrCharHeight + (titleCount - 1) * effectiveAttrLineSpacing else 0f
             val authorHeight = if (authorCount > 0) authorCount * attrCharHeight + (authorCount - 1) * effectiveAttrLineSpacing else 0f
-            val hasBoth = titleCount > 0 && authorCount > 0
-            val totalAttrHeight = titleHeight + authorHeight + (if (hasBoth) effectiveTitleAuthorGap else 0f)
+            val separatorHeight = if (hasBoth) attrCharHeight * 0.7f + separatorGap * 2f else 0f
+            val totalTextAttrHeight = titleHeight + authorHeight + separatorHeight
+
+            // 长方形朱红印章规格计算：宽度与落款字号协调（约 1.15x 字号），高度按古典 1.75:1 黄金比例
+            val sealWidth = if (input.includeSeal) currentAttributionFontSize * 1.15f else 0f
+            val sealHeight = if (input.includeSeal) sealWidth * 1.75f else 0f
+            val sealGap = if (input.includeSeal) currentAttributionFontSize * 0.55f else 0f
+            val totalAttrHeightWithSeal = totalTextAttrHeight + (if (input.includeSeal) sealGap + sealHeight else 0f)
+
+            // 检查落款总高度是否超出可用垂直高度：优先微调间距，杜绝随意将字号缩得很小
+            val maxAllowedAttrHeight = max(input.availableHeight - input.paddingTopPx - input.paddingBottomPx, 100f)
+            if (totalAttrHeightWithSeal > maxAllowedAttrHeight && totalAttrHeightWithSeal > 0f) {
+                val gentleScale = (maxAllowedAttrHeight / totalAttrHeightWithSeal).coerceIn(0.85f, 1.0f)
+                currentAttributionFontSize *= gentleScale
+            }
 
             // 落款 X 坐标：左侧留白 + 半个落款列宽
             val attrCenterX = input.paddingLeftPx + (currentAttributionFontSize / 2f)
 
-            // 落款 Y 坐标：底端锚定在可用高度 - 底部留白处，向上延伸起始坐标
+            // 落款 Y 坐标：底端锚定在可用高度 - 底部留白处，向上延伸起始坐标（将长方形印章高度一并纳入计算，下齐锚点）
             val bottomAnchor = input.availableHeight - input.paddingBottomPx
-            val attrStartY = max(bottomAnchor - totalAttrHeight, input.paddingTopPx)
+            val attrStartY = max(bottomAnchor - totalAttrHeightWithSeal, input.paddingTopPx)
 
             val attrGlyphs = mutableListOf<VerticalGlyphInfo>()
             var currAttrY = attrStartY
 
-            // 排布作品名（居于落款列上方）
+            // 1. 排布作品名（居于落款列上方）
             for (char in cleanTitle) {
                 val baselineY = currAttrY - attrAscent
                 attrGlyphs.add(
@@ -267,12 +296,24 @@ object VerticalLayoutEngine {
                 currAttrY += attrCharHeight + effectiveAttrLineSpacing
             }
 
-            // 若同时有作品名和作者，插入专属停顿留白间隔（替代生硬空格）
+            // 2. 若同时有作品名和作者，插入居中分隔符号「·」，间距自然紧凑
             if (hasBoth) {
-                currAttrY = currAttrY - effectiveAttrLineSpacing + effectiveTitleAuthorGap
+                currAttrY = currAttrY - effectiveAttrLineSpacing + separatorGap
+                val baselineY = currAttrY - attrAscent
+                attrGlyphs.add(
+                    VerticalGlyphInfo(
+                        char = '·',
+                        x = attrCenterX,
+                        y = baselineY,
+                        fontSizePx = currentAttributionFontSize * 0.95f,
+                        isPunctuation = true,
+                        isAttribution = true,
+                    )
+                )
+                currAttrY += attrCharHeight * 0.7f + separatorGap
             }
 
-            // 排布作者（居于落款列下方，下齐于底端锚点）
+            // 3. 排布作者（居于落款列下方）
             for (char in cleanAuthor) {
                 val baselineY = currAttrY - attrAscent
                 attrGlyphs.add(
@@ -288,12 +329,26 @@ object VerticalLayoutEngine {
                 currAttrY += attrCharHeight + effectiveAttrLineSpacing
             }
 
+            // 4. 计算长方形印章最终绝对坐标：位于作者文字正下方，与作者文字保持自然间距
+            if (input.includeSeal && sealWidth > 0f && sealHeight > 0f) {
+                // 扣减最后一个字符多累加的字间距，加上印章间隔
+                val sealTop = (currAttrY - effectiveAttrLineSpacing) + sealGap
+                val sealLeft = attrCenterX - (sealWidth / 2f)
+                computedSealInfo = VerticalSealInfo(
+                    x = sealLeft,
+                    y = sealTop,
+                    width = sealWidth,
+                    height = sealHeight,
+                    size = sealWidth,
+                )
+            }
+
             columns.add(
                 VerticalColumn(
                     columnIndex = textClauses.size,
                     glyphs = attrGlyphs,
                     columnWidth = currentAttributionFontSize,
-                    columnHeight = totalAttrHeight,
+                    columnHeight = totalAttrHeightWithSeal,
                     isAttribution = true,
                 )
             )
@@ -304,6 +359,7 @@ object VerticalLayoutEngine {
             contentWidth = input.availableWidth,
             contentHeight = input.availableHeight,
             fontSizePx = currentFontSize,
+            sealInfo = computedSealInfo,
         )
     }
 }

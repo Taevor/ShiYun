@@ -65,7 +65,7 @@ fun Work.formatAuthorDynasty(): String {
 fun Work.formatAuthorDynastyGenre(): String {
     val authorDynasty = formatAuthorDynasty()
     return if (authorDynasty.isNotEmpty()) {
-        "$authorDynasty  ·  ${genre.displayName}"
+        "$authorDynasty · ${genre.displayName}"
     } else {
         genre.displayName
     }

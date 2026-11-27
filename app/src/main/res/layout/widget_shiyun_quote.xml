@@ -43,7 +43,7 @@
         android:paddingRight="20dp"
         android:paddingBottom="10dp">
 
-        <!-- 顶部功能栏（标准尺寸展示，高度不足时自适应隐藏） -->
+        <!-- 顶部功能栏（左上角传统朱红长方形印章，右上角换一换刷新按钮） -->
         <LinearLayout
             android:id="@+id/widget_header_row"
             android:layout_width="match_parent"
@@ -51,16 +51,19 @@
             android:gravity="center_vertical"
             android:orientation="horizontal">
 
-            <TextView
+            <!-- 左上角诗云朱红长方形印章（替换原普通文字，右「诗」左「云」古朴金石质感） -->
+            <ImageView
                 android:id="@+id/widget_app_brand"
+                android:layout_width="wrap_content"
+                android:layout_height="22dp"
+                android:adjustViewBounds="true"
+                android:contentDescription="@string/app_name"
+                android:scaleType="fitStart" />
+
+            <FrameLayout
                 android:layout_width="0dp"
-                android:layout_height="wrap_content"
-                android:layout_weight="1"
-                android:alpha="0.85"
-                android:fontFamily="serif"
-                android:text="@string/app_name"
-                android:textSize="16sp"
-                android:textStyle="bold" />
+                android:layout_height="1dp"
+                android:layout_weight="1" />
 
             <ImageView
                 android:id="@+id/widget_btn_refresh"
@@ -116,6 +119,15 @@
                 android:maxLines="1"
                 android:text="@string/widget_default_author"
                 android:textSize="12sp" />
+
+            <!-- 作者名称后的小巧传统朱红印章（比例小巧、沉稳雅致、不抢正文） -->
+            <ImageView
+                android:id="@+id/widget_seal"
+                android:layout_width="15dp"
+                android:layout_height="15dp"
+                android:layout_marginStart="5dp"
+                android:contentDescription="@null"
+                android:scaleType="fitCenter" />
         </LinearLayout>
     </LinearLayout>
 
