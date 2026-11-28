@@ -69,7 +69,13 @@ import com.shi.yun.data.model.WorkListItem
 import com.shi.yun.data.model.formatAuthorDynasty
 import com.shi.yun.data.model.toWork
 import com.shi.yun.data.model.toWorkListItem
+import com.shi.yun.data.model.ReadingOrientation
+import com.shi.yun.data.model.ReadingPreferences
+import com.shi.yun.data.repository.CustomFontRepository
+import com.shi.yun.data.util.PoemCoupletExtractor
 import com.shi.yun.ui.detail.PoemTypography
+import com.shi.yun.ui.share.PoemSharePreviewDialog
+import com.shi.yun.ui.share.ShareIcon
 import com.shi.yun.ui.theme.LocalAppTheme
 import com.shi.yun.ui.theme.ThemeBackgroundStyle
 import com.shi.yun.ui.vertical.VerticalPoemCardContent
@@ -160,6 +166,8 @@ fun HomeScreen(
     onWorkClick: (Work, androidx.compose.ui.geometry.Rect?) -> Unit,
     modifier: Modifier = Modifier,
     isLoading: Boolean = false,
+    readingPreferences: ReadingPreferences = ReadingPreferences.Default,
+    customFontRepository: CustomFontRepository? = null,
 ) {
     if (recommendationList.isEmpty()) {
         Box(
@@ -240,6 +248,8 @@ fun HomeScreen(
         }
 
         var cardBounds by remember { mutableStateOf<androidx.compose.ui.geometry.Rect?>(null) }
+        var showShareDialog by remember { mutableStateOf(false) }
+        var workToShare by remember { mutableStateOf<Work?>(null) }
 
         // 3. 多方向卡片滑动手势容器与诗词短句（保留 statusBarsPadding 避免文字和触控区被状态栏遮挡）
         CardSwipeBox(
@@ -269,6 +279,39 @@ fun HomeScreen(
             ExcerptCard(
                 work = currentWork,
                 onPositioned = { rect -> cardBounds = rect },
+                onShareClick = {
+                    dismissHint()
+                    val couplet = PoemCoupletExtractor.extractCouplet(currentWork)
+                    val quoteWork = if (couplet != null) {
+                        currentWork.copy(
+                            title = couplet.title,
+                            author = couplet.author,
+                            dynasty = "",
+                            content = "${couplet.line1}\n${couplet.line2}", // 绝不加横排标点，保持首页古典纯汉字自然章法
+                            excerpt = "${couplet.line1}\n${couplet.line2}",
+                        )
+                    } else {
+                        currentWork.copy(dynasty = "")
+                    }
+                    workToShare = quoteWork
+                    showShareDialog = true
+                    AppLogger.interaction("HomeScreen", "ShareButton", "Click", "SUCCESS", "触发首页名句分享: ${quoteWork.title}")
+                },
+            )
+        }
+
+        // 首页名句分享画卷独立全屏预览 Dialog（保持首页纯正古典竖排排版，不特意调整到横排）
+        if (showShareDialog && workToShare != null) {
+            PoemSharePreviewDialog(
+                work = workToShare!!,
+                preferences = readingPreferences,
+                onDismiss = {
+                    showShareDialog = false
+                    workToShare = null
+                },
+                customFontRepository = customFontRepository,
+                isVertical = true,
+                isQuote = true,
             )
         }
 
@@ -525,6 +568,7 @@ private fun ExcerptCard(
     work: Work,
     modifier: Modifier = Modifier,
     onPositioned: (androidx.compose.ui.geometry.Rect) -> Unit = {},
+    onShareClick: () -> Unit = {},
 ) {
     val appTheme = LocalAppTheme.current
     val isDark = appTheme.themeId.isDark
@@ -534,7 +578,7 @@ private fun ExcerptCard(
 
     Surface(
         modifier = modifier
-            .widthIn(max = 520.dp)
+            .fillMaxWidth()
             .padding(horizontal = 24.dp)
             .onGloballyPositioned { coordinates ->
                 onPositioned(coordinates.boundsInRoot())
@@ -546,16 +590,28 @@ private fun ExcerptCard(
         shadowElevation = com.shi.yun.ui.theme.ThemeVisualSpecs.ELEVATION_ZERO,
     ) {
         Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 12.dp, vertical = 14.dp),
+            modifier = Modifier.fillMaxWidth(),
         ) {
             VerticalPoemCardContent(
                 work = work,
                 modifier = Modifier
                     .fillMaxWidth()
-                    .heightIn(min = 300.dp, max = 460.dp),
+                    .heightIn(min = 360.dp, max = 500.dp),
             )
+
+            // 首页名句分享按钮：置于卡片右下角，极简雅致，与古典排版浑然一体
+            androidx.compose.material3.IconButton(
+                onClick = onShareClick,
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .padding(8.dp)
+                    .size(40.dp),
+            ) {
+                ShareIcon(
+                    tint = appTheme.customTokens.secondaryText.copy(alpha = 0.65f),
+                    modifier = Modifier.size(20.dp),
+                )
+            }
         }
     }
 }

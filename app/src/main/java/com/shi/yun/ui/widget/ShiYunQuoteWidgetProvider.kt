@@ -18,8 +18,10 @@ import com.shi.yun.MainActivity
 import com.shi.yun.R
 import com.shi.yun.common.log.AppLogger
 import com.shi.yun.data.local.ShiYunDatabase
-import com.shi.yun.data.local.repository.RoomWorkRepository
+import com.shi.yun.data.local.UserDataDatabase
+import com.shi.yun.data.local.repository.LocalWorkRepository
 import com.shi.yun.data.model.Work
+import com.shi.yun.data.repository.WorkRepository
 import com.shi.yun.data.util.PoemCoupletExtractor
 import com.shi.yun.ui.theme.AppThemeId
 import com.shi.yun.ui.theme.AppThemePalette
@@ -237,7 +239,8 @@ class ShiYunQuoteWidgetProvider : AppWidgetProvider() {
          */
         suspend fun fetchAndSaveNewQuote(context: Context, appWidgetId: Int) {
             val database = ShiYunDatabase.getInstance(context)
-            val repo = RoomWorkRepository(database)
+            val userDatabase = UserDataDatabase.getInstance(context)
+            val repo: WorkRepository = LocalWorkRepository(database, userDatabase)
             val recs = repo.getHomeRecommendations(1)
             val work = recs.firstOrNull() ?: return
             saveQuoteData(context, appWidgetId, work)
@@ -412,7 +415,6 @@ class ShiYunQuoteWidgetProvider : AppWidgetProvider() {
             // 4. 文字色彩应用与右上角刷新图标着色
             views.setTextColor(R.id.widget_quote_text, colors.quoteTextColor)
             views.setTextColor(R.id.widget_author_text, colors.authorTextColor)
-            views.setTextColor(R.id.widget_app_brand, colors.primaryColor)
             views.setInt(R.id.widget_btn_refresh, "setColorFilter", colors.primaryColor)
 
             // 5. 填充名句正文（完全消除强制两行，让 TextView 根据实际可用宽度自适应排版）
@@ -423,6 +425,19 @@ class ShiYunQuoteWidgetProvider : AppWidgetProvider() {
             val isShortHeight = minHeight < 75
             val isMediumHeight = minHeight in 75..94
             val isNarrowWidth = minWidth < 180
+            val density = context.resources.displayMetrics.density
+
+            // 左上角长方形朱红印章（右「诗」左「云」）：根据高度自适应高度（18dp / 22dp）与黄金比例宽度
+            val brandSealHeightDp = if (isMediumHeight) 18f else 22f
+            val brandSealWidthDp = brandSealHeightDp * 1.75f
+            val brandSealWidthPx = (brandSealWidthDp * density).toInt()
+            val brandSealHeightPx = (brandSealHeightDp * density).toInt()
+            val brandSealBitmap = com.shi.yun.ui.seal.ShiYunSealHelper.getOrCreateWidgetSealBitmap(
+                widthPx = brandSealWidthPx,
+                heightPx = brandSealHeightPx,
+                orientation = com.shi.yun.ui.seal.ShiYunSealHelper.SealOrientation.HORIZONTAL,
+            )
+            views.setImageViewBitmap(R.id.widget_app_brand, brandSealBitmap)
 
             // 动态设置最大行数：极矮尺寸允许 2 行，标准高度允许 3 行，高大尺寸允许 4 行
             val maxLines = when {
@@ -438,33 +453,24 @@ class ShiYunQuoteWidgetProvider : AppWidgetProvider() {
                 views.setTextViewTextSize(R.id.widget_quote_text, TypedValue.COMPLEX_UNIT_SP, 14f)
                 views.setTextViewTextSize(R.id.widget_author_text, TypedValue.COMPLEX_UNIT_SP, 10f)
             } else if (isMediumHeight) {
-                // 中等高度空间：保留顶栏，微调字号
+                // 中等高度空间：保留顶栏，展示长方形朱红印章
                 views.setViewVisibility(R.id.widget_header_row, View.VISIBLE)
-                if (isNarrowWidth) {
-                    views.setViewVisibility(R.id.widget_app_brand, View.GONE)
-                } else {
-                    views.setViewVisibility(R.id.widget_app_brand, View.VISIBLE)
-                    views.setTextViewTextSize(R.id.widget_app_brand, TypedValue.COMPLEX_UNIT_SP, 14f)
-                }
+                views.setViewVisibility(R.id.widget_app_brand, if (isNarrowWidth) View.GONE else View.VISIBLE)
                 views.setTextViewTextSize(R.id.widget_quote_text, TypedValue.COMPLEX_UNIT_SP, 15f)
                 views.setTextViewTextSize(R.id.widget_author_text, TypedValue.COMPLEX_UNIT_SP, 11f)
             } else {
-                // 默认/宽敞空间（标准 4x2、全幅大卡片）：完整展示顶栏品牌（字号提升两级至 16sp）与刷新按钮
+                // 默认/宽敞空间（标准 4x2、全幅大卡片）：完整展示左上角长方形朱红印章与刷新按钮
                 views.setViewVisibility(R.id.widget_header_row, View.VISIBLE)
-                if (isNarrowWidth) {
-                    views.setViewVisibility(R.id.widget_app_brand, View.GONE)
-                } else {
-                    views.setViewVisibility(R.id.widget_app_brand, View.VISIBLE)
-                    views.setTextViewTextSize(R.id.widget_app_brand, TypedValue.COMPLEX_UNIT_SP, 16f)
-                }
+                views.setViewVisibility(R.id.widget_app_brand, if (isNarrowWidth) View.GONE else View.VISIBLE)
                 views.setTextViewTextSize(R.id.widget_quote_text, TypedValue.COMPLEX_UNIT_SP, 17f)
                 views.setTextViewTextSize(R.id.widget_author_text, TypedValue.COMPLEX_UNIT_SP, 12f)
             }
 
-            // 7. 填充出处文字
+            // 7. 填充出处文字（印章已在左上角展示，底部保持极简优雅）
             val isNarrowAttribution = isNarrowWidth || isShortHeight
             val attribution = formatAttribution(quoteData.title, quoteData.author, isNarrowAttribution)
             views.setTextViewText(R.id.widget_author_text, attribution)
+            views.setViewVisibility(R.id.widget_seal, View.GONE)
 
             // 8. 点击跳转详情页 PendingIntent（包含安全 URI、来源标记与 Android 14/15 官方 BAL 后台启动权限授权）
             val detailIntent = Intent(context, MainActivity::class.java).apply {
@@ -501,6 +507,7 @@ class ShiYunQuoteWidgetProvider : AppWidgetProvider() {
             views.setOnClickPendingIntent(R.id.widget_quote_text, detailPendingIntent)
             views.setOnClickPendingIntent(R.id.widget_footer_row, detailPendingIntent)
             views.setOnClickPendingIntent(R.id.widget_author_text, detailPendingIntent)
+            views.setOnClickPendingIntent(R.id.widget_seal, detailPendingIntent)
             views.setOnClickPendingIntent(R.id.widget_app_brand, detailPendingIntent)
 
             // 9. 为【换一换】功能绑定广播刷新 PendingIntent

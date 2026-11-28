@@ -64,8 +64,12 @@ import com.shi.yun.data.repository.LocalThemePreferencesRepository
 import com.shi.yun.data.repository.ReadingPreferencesRepository
 import com.shi.yun.data.repository.ThemePreferencesRepository
 import com.shi.yun.data.repository.WorkRepository
+import com.shi.yun.ui.author.AuthorDetailScreen
 import com.shi.yun.ui.category.CategoryDimension
 import com.shi.yun.ui.category.CategoryScreen
+import com.shi.yun.ui.category.MoreCipaiScreen
+import com.shi.yun.ui.category.ShugeSubTab
+import com.shi.yun.ui.classic.ClassicDetailScreen
 import com.shi.yun.ui.detail.DetailScreen
 import com.shi.yun.ui.favorite.FavoriteScreen
 import com.shi.yun.ui.home.HomeScreen
@@ -92,6 +96,52 @@ enum class AppTab(val label: String) {
     CATEGORY("分类"),
     SEARCH("搜索"),
     FAVORITE("收藏")
+}
+
+private sealed interface AppOverlay {
+    val instanceId: Long
+
+    data class WorkDetail(
+        override val instanceId: Long,
+        val work: Work,
+        val anthologyContextWorks: List<Work>? = null,
+        val anthologyIndex: Int = -1,
+        val classicName: String? = null,
+        val classicId: String? = null,
+    ) : AppOverlay
+
+    data class AuthorDetail(
+        override val instanceId: Long,
+        val authorId: String,
+    ) : AppOverlay
+
+    data class ClassicDetail(
+        override val instanceId: Long,
+        val classicId: String,
+    ) : AppOverlay
+
+    data class MoreCipai(
+        override val instanceId: Long,
+    ) : AppOverlay
+}
+
+private fun resolveEraIdForCategory(eraId: String?, dynastyName: String): String {
+    if (!eraId.isNullOrBlank()) return eraId
+    return when (dynastyName.trim()) {
+        "先秦" -> "era_xianqin"
+        "秦汉", "秦", "汉", "西汉", "东汉" -> "era_qinhan"
+        "魏晋", "魏", "晋", "西晋", "东晋", "三国" -> "era_weijin"
+        "南北朝" -> "era_nanbeichao"
+        "隋", "隋代" -> "era_sui"
+        "唐", "唐代" -> "era_tang"
+        "五代", "五代十国" -> "era_wudai"
+        "宋", "宋代", "北宋", "南宋" -> "era_song"
+        "辽", "金", "元", "辽金元", "元代" -> "era_liaojinyuan"
+        "明", "明代" -> "era_ming"
+        "清", "清代" -> "era_qing"
+        "近现代", "现代", "当代" -> "era_modern"
+        else -> dynastyName.trim().ifBlank { "全部" }
+    }
 }
 
 /**
@@ -121,6 +171,7 @@ fun ShiApp(
     targetWorkEventKey: Long = 0L,
     onTargetWorkIdConsumed: (() -> Unit)? = null,
     navigationChannel: Channel<String>? = null,
+    dictionaryQueryChannel: Channel<String>? = null,
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
@@ -136,7 +187,6 @@ fun ShiApp(
 
     var works by remember { mutableStateOf<List<Work>>(emptyList()) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
-    var selectedWork by remember { mutableStateOf<Work?>(null) }
     val scope = rememberCoroutineScope()
 
     fun loadData() {
@@ -252,7 +302,6 @@ fun ShiApp(
             MainContent(
                 repository = repository,
                 works = works,
-                selectedWork = selectedWork,
                 preferencesRepository = prefsRepo,
                 themeRepository = themeRepo,
                 customFontRepository = fontRepo,
@@ -260,14 +309,7 @@ fun ShiApp(
                 targetWorkEventKey = targetWorkEventKey,
                 onTargetWorkIdConsumed = onTargetWorkIdConsumed,
                 navigationChannel = navigationChannel,
-                onSelectWork = { work ->
-                    AppLogger.i("Detail", "进入作品详情: ID=${work.id}, 标题=${work.title}, 朝代=${work.dynasty}, 作者=${work.author}")
-                    selectedWork = work
-                },
-                onDismissDetail = {
-                    AppLogger.i("Detail", "离开作品详情")
-                    selectedWork = null
-                },
+                dictionaryQueryChannel = dictionaryQueryChannel,
             )
         }
     }
@@ -280,7 +322,6 @@ fun ShiApp(
 private fun MainContent(
     repository: WorkRepository,
     works: List<Work>,
-    selectedWork: Work?,
     preferencesRepository: ReadingPreferencesRepository,
     themeRepository: ThemePreferencesRepository,
     customFontRepository: CustomFontRepository,
@@ -288,8 +329,7 @@ private fun MainContent(
     targetWorkEventKey: Long = 0L,
     onTargetWorkIdConsumed: (() -> Unit)? = null,
     navigationChannel: Channel<String>? = null,
-    onSelectWork: (Work) -> Unit,
-    onDismissDetail: () -> Unit,
+    dictionaryQueryChannel: Channel<String>? = null,
     modifier: Modifier = Modifier,
 ) {
     val readingPreferences by preferencesRepository.preferencesFlow.collectAsState()
@@ -298,11 +338,13 @@ private fun MainContent(
     var showTextureTestScreen by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
 
-    // 顶层状态：当前选中的主功能 Tab
+    // 顶层状态：当前选中的主功能 Tab 与全屏覆盖栈（作品详情 / 作者主页 / 更多词牌）
     var currentTab by rememberSaveable { mutableStateOf(AppTab.HOME) }
+    val overlayStack = remember { mutableStateListOf<AppOverlay>() }
+    var nextOverlayId by remember { mutableLongStateOf(1L) }
 
-    // 在分类页或搜索页按下系统返回键时回到首页
-    BackHandler(enabled = selectedWork == null && currentTab != AppTab.HOME) {
+    // 在分类页、搜索页或收藏页按下系统返回键时回到首页
+    BackHandler(enabled = overlayStack.isEmpty() && currentTab != AppTab.HOME) {
         currentTab = AppTab.HOME
     }
 
@@ -311,6 +353,17 @@ private fun MainContent(
     var isHomeLoading by remember { mutableStateOf(true) }
     var homeCurrentIndex by rememberSaveable { mutableIntStateOf(0) }
     var isHomeHintShown by remember { mutableStateOf(preferencesRepository.isHomeGestureHintShown()) }
+    var classicNames by remember { mutableStateOf<Set<String>>(emptySet()) }
+
+    LaunchedEffect(repository) {
+        classicNames = try {
+            repository.getAllClassicNames()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            emptySet()
+        }
+    }
 
     // 首次冷启动：优先极速装载首页精选经典推荐集（毫秒级响应，无需等待全量作品扫描）
     LaunchedEffect(Unit) {
@@ -343,14 +396,19 @@ private fun MainContent(
         }
     }
 
-    // ========== 分类页状态提升（持久留存，维度解耦，三维独立滚动状态） ==========
+    // ========== 分类页状态提升（持久留存，维度解耦，四维独立滚动状态） ==========
     val categoryDynastyListState = rememberLazyListState()
     val categoryGenreListState = rememberLazyListState()
     val categoryAnthologyListState = rememberLazyListState()
+    val categoryAuthorListState = rememberLazyListState()
     var selectedDimension by rememberSaveable { mutableStateOf(CategoryDimension.DYNASTY) }
     var selectedDynasty by rememberSaveable { mutableStateOf("全部") }
     var selectedGenre by rememberSaveable { mutableStateOf("ALL") }
+    var selectedSubGenre by rememberSaveable { mutableStateOf("ALL") }
+    var selectedCipai by rememberSaveable { mutableStateOf("ALL") }
     var selectedAnthologyId by rememberSaveable { mutableStateOf("") }
+    var selectedShugeSubTab by rememberSaveable { mutableStateOf(ShugeSubTab.ANTHOLOGY) }
+    var selectedAuthorEra by rememberSaveable { mutableStateOf("ALL") }
     var requestVersion by remember { mutableLongStateOf(0L) }
 
     fun onDimensionChange(newDimension: CategoryDimension) {
@@ -370,6 +428,22 @@ private fun MainContent(
     fun onGenreChange(newGenre: String) {
         if (selectedGenre != newGenre) {
             selectedGenre = newGenre
+            selectedSubGenre = "ALL"
+            selectedCipai = "ALL"
+            requestVersion++
+        }
+    }
+
+    fun onSubGenreChange(newSubGenre: String) {
+        if (selectedSubGenre != newSubGenre) {
+            selectedSubGenre = newSubGenre
+            requestVersion++
+        }
+    }
+
+    fun onCipaiChange(newCipai: String) {
+        if (selectedCipai != newCipai) {
+            selectedCipai = newCipai
             requestVersion++
         }
     }
@@ -381,13 +455,21 @@ private fun MainContent(
         }
     }
 
+    fun onShugeSubTabChange(newTab: ShugeSubTab) {
+        if (selectedShugeSubTab != newTab) {
+            selectedShugeSubTab = newTab
+        }
+    }
+
+    fun onAuthorEraChange(newEraId: String) {
+        if (selectedAuthorEra != newEraId) {
+            selectedAuthorEra = newEraId
+        }
+    }
+
     fun onRetryCategory() {
         requestVersion++
     }
-
-    // ========== 选本阅读切篇上下文状态 ==========
-    var anthologyContextWorks by remember { mutableStateOf<List<Work>?>(null) }
-    var anthologyCurrentIndex by remember { mutableIntStateOf(-1) }
 
     // 容器转场来源矩形坐标快照与交互锁
     var transitionSourceRect by remember { mutableStateOf<androidx.compose.ui.geometry.Rect?>(null) }
@@ -402,8 +484,22 @@ private fun MainContent(
     var isAuxiliaryLoading by remember { mutableStateOf(false) }
     var detailContentStatus by remember { mutableStateOf(DetailContentStatus.LOADING) }
 
+    fun clearAllOverlays() {
+        detailLoadJob?.cancel()
+        auxiliaryLoadJob?.cancel()
+        currentTargetWorkId = null
+        auxiliaryWorkId = null
+        currentAuxiliaryContent = null
+        isAuxiliaryLoading = false
+        detailContentStatus = DetailContentStatus.LOADING
+        transitionSourceRect = null
+        isTransitioning = false
+        overlayStack.clear()
+        AppLogger.i("Detail", "离开全屏详情层")
+    }
+
     // 核心作品详情与辅助内容加载执行器（统一控制协程取消、目标 ID 绑定与生命周期）
-    fun loadWorkDetail(targetWork: Work) {
+    fun loadWorkDetail(targetWork: Work, targetInstanceId: Long) {
         detailLoadJob?.cancel()
         auxiliaryLoadJob?.cancel()
         currentTargetWorkId = targetWork.id
@@ -412,20 +508,35 @@ private fun MainContent(
         isAuxiliaryLoading = true
         detailContentStatus = if (targetWork.content.isNotBlank()) DetailContentStatus.SUCCESS else DetailContentStatus.LOADING
 
-        // 2. 第二阶段：后台协程异步单篇按需加载完整作品（包含完整正文、排版）
+        // 2. 第二阶段：后台协程异步单篇按需加载完整作品（包含完整正文、作者/朝代/词牌引用及典籍所属判定）
         detailLoadJob = scope.launch {
             try {
                 val fullWork = repository.getWorkById(targetWork.id)
+                val resolvedClassicName = repository.getClassicNameByWorkId(targetWork.id)
+                val resolvedClassicId = if (resolvedClassicName != null) {
+                    repository.getClassicIdByWorkId(targetWork.id)
+                } else {
+                    null
+                }
                 if (currentTargetWorkId == targetWork.id) {
-                    if (fullWork != null) {
-                        detailContentStatus = DetailContentStatus.SUCCESS
-                        onSelectWork(fullWork)
+                    val idx = overlayStack.indexOfFirst { it.instanceId == targetInstanceId }
+                    if (idx >= 0) {
+                        val current = overlayStack[idx] as? AppOverlay.WorkDetail
+                        if (current != null && current.work.id == targetWork.id) {
+                            overlayStack[idx] = current.copy(
+                                work = fullWork ?: current.work,
+                                classicName = resolvedClassicName,
+                                classicId = resolvedClassicId,
+                            )
+                        }
+                    }
+                    detailContentStatus = if (fullWork != null) {
+                        DetailContentStatus.SUCCESS
                     } else {
-                        detailContentStatus = DetailContentStatus.NOT_FOUND
+                        DetailContentStatus.NOT_FOUND
                     }
                 }
             } catch (e: CancellationException) {
-                // 协程正常取消时必须重新抛出，严禁当作普通加载错误捕获
                 throw e
             } catch (e: Exception) {
                 AppLogger.w("ShiApp", "按需加载作品完整详情异常: ${e.message}")
@@ -435,7 +546,7 @@ private fun MainContent(
             }
         }
 
-        // 3. 第三阶段：后台协程异步预加载当前作品的辅助内容（注释、译文、赏析）
+        // 3. 第三阶段：后台协程异步预加载当前作品的辅助内容（注释、译文、赏析、创作背景）
         auxiliaryLoadJob = scope.launch {
             try {
                 val aux = repository.getAuxiliaryContent(targetWork.id)
@@ -445,7 +556,6 @@ private fun MainContent(
                     isAuxiliaryLoading = false
                 }
             } catch (e: CancellationException) {
-                // 协程正常取消时必须重新抛出，严禁当作普通加载错误捕获
                 throw e
             } catch (e: Exception) {
                 AppLogger.w("ShiApp", "预加载作品辅助内容异常: ${e.message}")
@@ -456,29 +566,163 @@ private fun MainContent(
         }
     }
 
-    // 统一处理作品点击进入详情（记录来源矩形快照，并在进入转场期间防二次重入，三阶段平滑加载）
-    fun navigateToDetail(work: Work, contextWorks: List<Work>?, sourceRect: androidx.compose.ui.geometry.Rect?) {
-        if (isTransitioning || selectedWork != null) return
-        isTransitioning = true
-        transitionSourceRect = sourceRect
-        anthologyContextWorks = contextWorks
-        anthologyCurrentIndex = if (contextWorks != null) contextWorks.indexOfFirst { it.id == work.id } else -1
+    // 当从叠加层返回到下层已有作品详情时，自动恢复该作品的辅助内容与详情状态
+    val currentTopOverlay = overlayStack.lastOrNull()
+    LaunchedEffect(currentTopOverlay?.instanceId) {
+        if (currentTopOverlay is AppOverlay.WorkDetail && currentTargetWorkId != currentTopOverlay.work.id) {
+            loadWorkDetail(currentTopOverlay.work, currentTopOverlay.instanceId)
+        }
+    }
 
-        // 1. 第一阶段启动：优先使用列表元数据，容器转场毫秒级启动
-        onSelectWork(work)
-        loadWorkDetail(work)
+    // 统一处理作品点击进入详情（支持从主列表展开及从作者作品列表叠加进入）
+    fun navigateToDetail(work: Work, contextWorks: List<Work>?, sourceRect: androidx.compose.ui.geometry.Rect?) {
+        if (overlayStack.isEmpty()) {
+            if (isTransitioning) return
+            isTransitioning = true
+            transitionSourceRect = sourceRect
+        } else if (overlayStack.lastOrNull() is AppOverlay.WorkDetail) {
+            return
+        }
+        val instanceId = nextOverlayId++
+        val index = if (contextWorks != null) contextWorks.indexOfFirst { it.id == work.id } else -1
+        AppLogger.i("Detail", "进入作品详情: ID=${work.id}, 标题=${work.title}, 朝代=${work.dynasty}, 作者=${work.author}")
+        overlayStack.add(
+            AppOverlay.WorkDetail(
+                instanceId = instanceId,
+                work = work,
+                anthologyContextWorks = contextWorks,
+                anthologyIndex = index,
+            ),
+        )
+        loadWorkDetail(work, instanceId)
+    }
+
+    fun navigateToAuthor(authorId: String) {
+        val trimmed = authorId.trim()
+        if (trimmed.isEmpty()) return
+        val top = overlayStack.lastOrNull()
+        if (top is AppOverlay.AuthorDetail && top.authorId == trimmed) return
+        AppLogger.i("Author", "进入作者详情: authorId=$trimmed")
+        val instanceId = nextOverlayId++
+        overlayStack.add(AppOverlay.AuthorDetail(instanceId = instanceId, authorId = trimmed))
+    }
+
+    fun navigateToClassic(classicId: String) {
+        val trimmed = classicId.trim()
+        if (trimmed.isEmpty()) return
+        val top = overlayStack.lastOrNull()
+        if (top is AppOverlay.ClassicDetail && top.classicId == trimmed) return
+        // 若栈中紧邻前一层已是同一部典籍目录（如从目录点进单篇后又点“收录于”），直接弹出当前详情返回该目录
+        val prev = overlayStack.getOrNull(overlayStack.lastIndex - 1)
+        if (top is AppOverlay.WorkDetail && prev is AppOverlay.ClassicDetail && prev.classicId == trimmed) {
+            detailLoadJob?.cancel()
+            auxiliaryLoadJob?.cancel()
+            overlayStack.removeAt(overlayStack.lastIndex)
+            AppLogger.i("Classic", "返回已有典籍目录页: classicId=$trimmed")
+            return
+        }
+        AppLogger.i("Classic", "进入典籍详情: classicId=$trimmed")
+        val instanceId = nextOverlayId++
+        overlayStack.add(AppOverlay.ClassicDetail(instanceId = instanceId, classicId = trimmed))
+    }
+
+    fun navigateToClassicByWorkId(workId: String, knownClassicId: String? = null) {
+        val preloaded = knownClassicId?.trim()?.takeIf { it.isNotEmpty() }
+        if (preloaded != null) {
+            navigateToClassic(preloaded)
+            return
+        }
+        val trimmedWorkId = workId.trim()
+        if (trimmedWorkId.isEmpty()) return
+        scope.launch {
+            try {
+                val resolvedClassicId = repository.getClassicIdByWorkId(trimmedWorkId)
+                if (!resolvedClassicId.isNullOrBlank()) {
+                    navigateToClassic(resolvedClassicId)
+                } else {
+                    AppLogger.w("Classic", "未反查到作品所属典籍 ID: workId=$trimmedWorkId")
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                AppLogger.e("Classic", "反查作品所属典籍 ID 异常: workId=$trimmedWorkId, ${e.message}", e)
+            }
+        }
+    }
+
+    fun navigateToDetailByWorkId(workId: String, sourceRect: androidx.compose.ui.geometry.Rect?) {
+        val trimmed = workId.trim()
+        if (trimmed.isEmpty()) return
+        val fastMatch = works.firstOrNull { it.id == trimmed }
+        if (fastMatch != null) {
+            navigateToDetail(fastMatch, null, sourceRect)
+            return
+        }
+        scope.launch {
+            try {
+                val target = repository.getWorkById(trimmed)
+                if (target != null) {
+                    navigateToDetail(target, null, sourceRect)
+                } else {
+                    AppLogger.w("Classic", "未找到对应典籍篇目作品: workId=$trimmed")
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                AppLogger.e("Classic", "跳转典籍篇目详情失败: workId=$trimmed, ${e.message}", e)
+            }
+        }
+    }
+
+    fun navigateToMoreCipai() {
+        val top = overlayStack.lastOrNull()
+        if (top is AppOverlay.MoreCipai) return
+        val instanceId = nextOverlayId++
+        overlayStack.add(AppOverlay.MoreCipai(instanceId = instanceId))
+    }
+
+    fun navigateToCategoryDynasty(eraId: String?, dynastyName: String) {
+        val resolvedEra = resolveEraIdForCategory(eraId, dynastyName)
+        AppLogger.i("Navigation", "从详情页跳转至朝代分类: era=$resolvedEra (dynasty=$dynastyName)")
+        clearAllOverlays()
+        currentTab = AppTab.CATEGORY
+        selectedDimension = CategoryDimension.DYNASTY
+        selectedDynasty = resolvedEra
+        requestVersion++
+    }
+
+    fun navigateToCategoryCipai(cipaiId: String?, cipaiName: String) {
+        val resolvedCipai = cipaiId?.takeIf { it.isNotBlank() } ?: cipaiName.trim()
+        if (resolvedCipai.isBlank()) return
+        AppLogger.i("Navigation", "从详情页跳转至词牌分类: cipai=$resolvedCipai ($cipaiName)")
+        clearAllOverlays()
+        currentTab = AppTab.CATEGORY
+        selectedDimension = CategoryDimension.GENRE
+        selectedGenre = "g_ci"
+        selectedSubGenre = "ALL"
+        selectedCipai = resolvedCipai
+        requestVersion++
+    }
+
+    fun popTopOverlay(requestContainerDismiss: () -> Unit) {
+        if (overlayStack.size > 1) {
+            val popped = overlayStack.removeAt(overlayStack.lastIndex)
+            if (popped is AppOverlay.WorkDetail) {
+                detailLoadJob?.cancel()
+                auxiliaryLoadJob?.cancel()
+            }
+        } else {
+            requestContainerDismiss()
+        }
     }
 
     // 外部深度链接与桌面小组件专属直达通道（跨越现有界面状态与动画锁，支持热唤醒下快速换篇与重复点击直达）
     fun openWorkDetailDirectly(work: Work) {
         AppLogger.i("Detail", "小组件直达通道进入详情: ID=${work.id}, 标题=${work.title}, 朝代=${work.dynasty}, 作者=${work.author}")
-        transitionSourceRect = null
-        anthologyContextWorks = null
-        anthologyCurrentIndex = -1
-        isTransitioning = false
-
-        onSelectWork(work)
-        loadWorkDetail(work)
+        clearAllOverlays()
+        val instanceId = nextOverlayId++
+        overlayStack.add(AppOverlay.WorkDetail(instanceId = instanceId, work = work))
+        loadWorkDetail(work, instanceId)
     }
 
     // 监听 Channel 导航请求（小组件高频连续点击 / 外部深度链接，CONFLATED 确保最新请求必达且绝无状态竞争）
@@ -525,31 +769,29 @@ private fun MainContent(
 
     // 选本内切篇：上一首（切篇后清除来源矩形，返回时自动优雅降级为淡出）
     fun onPreviousAnthologyWork() {
-        val list = anthologyContextWorks ?: return
-        if (anthologyCurrentIndex > 0) {
-            val prevIndex = anthologyCurrentIndex - 1
+        val top = overlayStack.lastOrNull() as? AppOverlay.WorkDetail ?: return
+        val list = top.anthologyContextWorks ?: return
+        if (top.anthologyIndex > 0) {
+            val prevIndex = top.anthologyIndex - 1
             val prevWork = list[prevIndex]
-            anthologyCurrentIndex = prevIndex
             transitionSourceRect = null // 切篇后坐标失效，标记为 null 以便返回时平滑降级
             AppLogger.i("Detail", "选本切篇 [上一首]: 序号=$prevIndex, 作品 ID=${prevWork.id}, 标题=${prevWork.title}")
-
-            onSelectWork(prevWork)
-            loadWorkDetail(prevWork)
+            overlayStack[overlayStack.lastIndex] = top.copy(work = prevWork, anthologyIndex = prevIndex, classicName = null)
+            loadWorkDetail(prevWork, top.instanceId)
         }
     }
 
     // 选本内切篇：下一首（切篇后清除来源矩形，返回时自动优雅降级为淡出）
     fun onNextAnthologyWork() {
-        val list = anthologyContextWorks ?: return
-        if (anthologyCurrentIndex in 0 until list.size - 1) {
-            val nextIndex = anthologyCurrentIndex + 1
+        val top = overlayStack.lastOrNull() as? AppOverlay.WorkDetail ?: return
+        val list = top.anthologyContextWorks ?: return
+        if (top.anthologyIndex in 0 until list.size - 1) {
+            val nextIndex = top.anthologyIndex + 1
             val nextWork = list[nextIndex]
-            anthologyCurrentIndex = nextIndex
             transitionSourceRect = null // 切篇后坐标失效，标记为 null 以便返回时平滑降级
             AppLogger.i("Detail", "选本切篇 [下一首]: 序号=$nextIndex, 作品 ID=${nextWork.id}, 标题=${nextWork.title}")
-
-            onSelectWork(nextWork)
-            loadWorkDetail(nextWork)
+            overlayStack[overlayStack.lastIndex] = top.copy(work = nextWork, anthologyIndex = nextIndex, classicName = null)
+            loadWorkDetail(nextWork, top.instanceId)
         }
     }
 
@@ -562,23 +804,12 @@ private fun MainContent(
     val favoriteIds by repository.favoriteIdsFlow.collectAsState()
 
     Box(modifier = modifier.fillMaxSize()) {
-        // 详情页全屏浮层与底层页面容器转场（接管底层页面透明度，转场时平滑淡出，彻底消除文字重叠）
+        // 全屏覆盖层与底层页面容器转场（接管底层页面透明度，转场时平滑淡出，彻底消除文字重叠）
         com.shi.yun.ui.animation.ContainerTransformBox(
-            visible = selectedWork != null,
-            sourceRect = transitionSourceRect,
+            visible = overlayStack.isNotEmpty(),
+            sourceRect = if (overlayStack.size == 1) transitionSourceRect else null,
             onDismissRequest = {
-                detailLoadJob?.cancel()
-                auxiliaryLoadJob?.cancel()
-                currentTargetWorkId = null
-                auxiliaryWorkId = null
-                currentAuxiliaryContent = null
-                isAuxiliaryLoading = false
-                detailContentStatus = DetailContentStatus.LOADING
-                anthologyContextWorks = null
-                anthologyCurrentIndex = -1
-                transitionSourceRect = null
-                isTransitioning = false
-                onDismissDetail()
+                clearAllOverlays()
             },
             underlyingContent = {
                 Column(modifier = Modifier.fillMaxSize()) {
@@ -612,25 +843,40 @@ private fun MainContent(
                                         onWorkClick = { work, rect ->
                                             navigateToDetail(work, null, rect)
                                         },
+                                        readingPreferences = readingPreferences,
+                                        customFontRepository = customFontRepository,
                                     )
                                 }
                                 AppTab.CATEGORY -> {
                                     CategoryScreen(
                                         repository = repository,
                                         works = works,
-                                        isWorkDetailOpen = selectedWork != null,
+                                        isWorkDetailOpen = overlayStack.isNotEmpty(),
                                         dynastyListState = categoryDynastyListState,
                                         genreListState = categoryGenreListState,
                                         anthologyListState = categoryAnthologyListState,
+                                        authorListState = categoryAuthorListState,
                                         selectedDimension = selectedDimension,
                                         selectedDynasty = selectedDynasty,
                                         selectedGenre = selectedGenre,
+                                        selectedSubGenre = selectedSubGenre,
+                                        selectedCipai = selectedCipai,
                                         selectedAnthologyId = selectedAnthologyId,
+                                        selectedShugeSubTab = selectedShugeSubTab,
+                                        selectedAuthorEra = selectedAuthorEra,
                                         requestVersion = requestVersion,
                                         onDimensionChange = ::onDimensionChange,
                                         onDynastyChange = ::onDynastyChange,
                                         onGenreChange = ::onGenreChange,
+                                        onSubGenreChange = ::onSubGenreChange,
+                                        onCipaiChange = ::onCipaiChange,
+                                        onMoreCipaiClick = ::navigateToMoreCipai,
                                         onAnthologyChange = ::onAnthologyChange,
+                                        onShugeSubTabChange = ::onShugeSubTabChange,
+                                        onAuthorEraChange = ::onAuthorEraChange,
+                                        onAuthorClick = ::navigateToAuthor,
+                                        onClassicClick = ::navigateToClassic,
+                                        classicNames = classicNames,
                                         onRetry = ::onRetryCategory,
                                         onWorkClick = { work, ctxWorks, rect ->
                                             navigateToDetail(work, ctxWorks, rect)
@@ -646,6 +892,7 @@ private fun MainContent(
                                         onWorkClick = { work, rect ->
                                             navigateToDetail(work, null, rect)
                                         },
+                                        onAuthorClick = ::navigateToAuthor,
                                     )
                                 }
                                 AppTab.FAVORITE -> {
@@ -668,7 +915,7 @@ private fun MainContent(
                     ShiBottomNavigationBar(
                         currentTab = currentTab,
                         onTabSelected = { newTab ->
-                            if (selectedWork == null && currentTab != newTab) {
+                            if (overlayStack.isEmpty() && currentTab != newTab) {
                                 AppLogger.i("Navigation", "切换底部主导航: ${currentTab.label} -> ${newTab.label}")
                                 currentTab = newTab
                             }
@@ -677,46 +924,99 @@ private fun MainContent(
                 }
             },
         ) { requestDismiss ->
-            selectedWork?.let { work ->
-                val isFav = favoriteIds.contains(work.id)
-                val inAnthology = anthologyContextWorks != null
-                val hasPrev = inAnthology && anthologyCurrentIndex > 0
-                val hasNxt = inAnthology && anthologyContextWorks?.let { anthologyCurrentIndex in 0 until it.size - 1 } == true
-                val effectiveAuxiliary = if (auxiliaryWorkId == work.id) currentAuxiliaryContent else null
-                val auxiliaryLoading = isAuxiliaryLoading && effectiveAuxiliary == null
+            // 当叠加栈超过 1 层时，系统返回优先弹出栈顶页；最后一层交由 ContainerTransformBox 执行收拢动画
+            BackHandler(enabled = overlayStack.size > 1) {
+                popTopOverlay(requestDismiss)
+            }
 
-                DetailScreen(
-                    work = work,
-                    isFavorite = isFav,
-                    onToggleFavorite = {
-                        scope.launch {
-                            repository.toggleFavorite(work.id)
-                        }
-                    },
-                    onBack = requestDismiss,
-                    onPreviousWork = if (inAnthology) ::onPreviousAnthologyWork else null,
-                    onNextWork = if (inAnthology) ::onNextAnthologyWork else null,
-                    hasPrevious = hasPrev,
-                    hasNext = hasNxt,
-                    preferences = readingPreferences,
-                    onPreferencesChange = { newPrefs ->
-                        scope.launch {
-                            preferencesRepository.updatePreferences(newPrefs)
-                        }
-                    },
-                    onResetPreferences = {
-                        scope.launch {
-                            preferencesRepository.resetToDefault()
-                        }
-                    },
-                    customFontRepository = customFontRepository,
-                    auxiliaryContent = effectiveAuxiliary,
-                    isAuxiliaryLoading = auxiliaryLoading,
-                    contentStatus = detailContentStatus,
-                    onRetryLoad = {
-                        loadWorkDetail(work)
-                    },
-                )
+            AnimatedContent(
+                targetState = overlayStack.lastOrNull(),
+                contentKey = { it?.instanceId },
+                transitionSpec = {
+                    fadeIn(animationSpec = tween(200)) togetherWith fadeOut(animationSpec = tween(160))
+                },
+                label = "OverlayStackTransition",
+            ) { overlay ->
+                when (overlay) {
+                    is AppOverlay.WorkDetail -> {
+                        val work = overlay.work
+                        val isFav = favoriteIds.contains(work.id)
+                        val inAnthology = overlay.anthologyContextWorks != null
+                        val hasPrev = inAnthology && overlay.anthologyIndex > 0
+                        val hasNxt = overlay.anthologyContextWorks != null &&
+                            overlay.anthologyIndex in 0 until overlay.anthologyContextWorks.size - 1
+                        val effectiveAuxiliary = if (auxiliaryWorkId == work.id) currentAuxiliaryContent else null
+                        val auxiliaryLoading = isAuxiliaryLoading && effectiveAuxiliary == null
+
+                        DetailScreen(
+                            work = work,
+                            isFavorite = isFav,
+                            onToggleFavorite = {
+                                scope.launch {
+                                    repository.toggleFavorite(work.id)
+                                }
+                            },
+                            onBack = { popTopOverlay(requestDismiss) },
+                            onPreviousWork = if (inAnthology) ::onPreviousAnthologyWork else null,
+                            onNextWork = if (inAnthology) ::onNextAnthologyWork else null,
+                            hasPrevious = hasPrev,
+                            hasNext = hasNxt,
+                            preferences = readingPreferences,
+                            onPreferencesChange = { newPrefs ->
+                                scope.launch {
+                                    preferencesRepository.updatePreferences(newPrefs)
+                                }
+                            },
+                            onResetPreferences = {
+                                scope.launch {
+                                    preferencesRepository.resetToDefault()
+                                }
+                            },
+                            customFontRepository = customFontRepository,
+                            auxiliaryContent = effectiveAuxiliary,
+                            isAuxiliaryLoading = auxiliaryLoading,
+                            contentStatus = detailContentStatus,
+                            onRetryLoad = {
+                                loadWorkDetail(work, overlay.instanceId)
+                            },
+                            dictionaryQueryChannel = dictionaryQueryChannel,
+                            onAuthorClick = ::navigateToAuthor,
+                            onDynastyClick = ::navigateToCategoryDynasty,
+                            onCipaiClick = ::navigateToCategoryCipai,
+                            onClassicClick = { navigateToClassicByWorkId(work.id, overlay.classicId) },
+                            classicName = overlay.classicName,
+                            classicNames = classicNames,
+                        )
+                    }
+
+                    is AppOverlay.AuthorDetail -> {
+                        AuthorDetailScreen(
+                            authorId = overlay.authorId,
+                            repository = repository,
+                            onBack = { popTopOverlay(requestDismiss) },
+                            onWorkClick = { work, ctxWorks, rect ->
+                                navigateToDetail(work, ctxWorks, rect)
+                            },
+                        )
+                    }
+
+                    is AppOverlay.ClassicDetail -> {
+                        ClassicDetailScreen(
+                            classicId = overlay.classicId,
+                            repository = repository,
+                            onBack = { popTopOverlay(requestDismiss) },
+                            onWorkClick = ::navigateToDetailByWorkId,
+                        )
+                    }
+
+                    is AppOverlay.MoreCipai -> {
+                        MoreCipaiScreen(
+                            onBack = { popTopOverlay(requestDismiss) },
+                        )
+                    }
+
+                    null -> Unit
+                }
             }
         }
 

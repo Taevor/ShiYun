@@ -46,6 +46,21 @@ enum class ReadingPaperStyle(val id: String, val displayName: String) {
 }
 
 /**
+ * 诗词阅读排版方向枚举（横排 / 竖排）
+ */
+enum class ReadingOrientation(val id: String, val displayName: String) {
+    HORIZONTAL("horizontal", "横排"),
+    VERTICAL("vertical", "竖排");
+
+    companion object {
+        fun fromId(id: String?): ReadingOrientation {
+            if (id.isNullOrBlank()) return HORIZONTAL
+            return entries.firstOrNull { it.id.equals(id.trim(), ignoreCase = true) } ?: HORIZONTAL
+        }
+    }
+}
+
+/**
  * 诗云全局阅读偏好配置实体（轻量、跨作品全局生效、持久化落盘）
  */
 data class ReadingPreferences(
@@ -68,6 +83,9 @@ data class ReadingPreferences(
     val paperStyle: ReadingPaperStyle = ReadingPaperStyle.FOLLOW_THEME,
     val customFontId: String? = null,             // 用户导入自定义字体 ID（为空时使用 fontType）
     val customFontName: String? = null,           // 用户导入自定义字体显示名称
+
+    // ========== 4. 排版方向 ==========
+    val orientation: ReadingOrientation = ReadingOrientation.HORIZONTAL, // 排版方向（横排 / 竖排）
 ) {
     /**
      * 针对各排版参数施加边界约束与安全修正，防止非法数值输入导致渲染异常
@@ -86,6 +104,7 @@ data class ReadingPreferences(
             firstLineIndentSpaces = if (firstLineIndentSpaces >= 1) 2 else 0,
             customFontId = customFontId?.trim()?.takeIf { it.isNotEmpty() },
             customFontName = customFontName?.trim()?.takeIf { it.isNotEmpty() },
+            orientation = orientation,
         )
     }
 
@@ -134,6 +153,7 @@ data class ReadingPreferences(
             firstLineIndentSpaces = safe.firstLineIndentSpaces,
             backgroundColor = bg,
             textColor = txt,
+            isVertical = safe.orientation == ReadingOrientation.VERTICAL,
         )
     }
 
@@ -161,6 +181,7 @@ data class ReadingPreferences(
         if (safe.customFontName != null) {
             obj.put("customFontName", safe.customFontName)
         }
+        obj.put("orientation", safe.orientation.id)
         return obj.toString()
     }
 
@@ -189,6 +210,7 @@ data class ReadingPreferences(
                     paperStyle = ReadingPaperStyle.fromId(obj.optString("paperStyle", Default.paperStyle.id)),
                     customFontId = obj.optString("customFontId").trim().takeIf { it.isNotEmpty() },
                     customFontName = obj.optString("customFontName").trim().takeIf { it.isNotEmpty() },
+                    orientation = ReadingOrientation.fromId(obj.optString("orientation", Default.orientation.id)),
                 ).coerced()
             } catch (_: Exception) {
                 Default

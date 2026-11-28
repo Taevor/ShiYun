@@ -7,7 +7,7 @@
 <p align="center">
   <img src="https://img.shields.io/badge/Platform-Android%2010%2B-green.svg" alt="Platform" />
   <img src="https://img.shields.io/badge/License-MIT-orange.svg" alt="License" />
-  <img src="https://img.shields.io/badge/Version-0.2.0-blue.svg" alt="Version" />
+  <img src="https://img.shields.io/badge/Version-0.4.0-blue.svg" alt="Version" />
 </p>
 
 ---
@@ -88,6 +88,17 @@
   - 前往 GitHub 项目主页的 [Releases 页面](https://github.com/Taevor/shiyun/releases)；
   - 在最新发布版本的 **Assets** 列表中下载 `app-release.apk`；
   - 下载完成后在系统文件管理或通知栏中点击安装包直接安装即可开始阅读。
+
+### 💻 源码编译须知
+
+由于完整的古典文学数据库（`shiyun.db`，约 165MB）超出了 GitHub 仓库的体积限制，**本源码仓库未直接包含该文件**。
+
+如果您想从源码编译出包含完整数据的 App，请：
+1. 前往本项目的 **Releases** 页面下载 `shiyun.db`。
+2. 将该文件放入本地项目的 `app/src/main/assets/database/` 目录下。
+3. 重新编译打包。
+
+*(注：直接下载 Releases 中的 `app-release.apk` 安装最方便，APK 内已打包完整数据库)*
 
 ---
 

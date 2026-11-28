@@ -5,7 +5,6 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.ui.draw.clip
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -16,9 +15,12 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
@@ -67,60 +69,39 @@ import androidx.compose.ui.unit.sp
 import com.shi.yun.common.log.AppLogger
 import com.shi.yun.data.model.Anthology
 import com.shi.yun.data.model.AnthologyWorkItem
+import com.shi.yun.data.model.AuthorProfile
+import com.shi.yun.data.model.CipaiInfo
+import com.shi.yun.data.model.ClassicBookInfo
 import com.shi.yun.data.model.Work
 import com.shi.yun.data.model.formatAuthorDynasty
 import com.shi.yun.data.model.formatAuthorDynastyGenre
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.withContext
 import com.shi.yun.data.model.toWork
 import com.shi.yun.data.repository.WorkRepository
 import kotlin.coroutines.cancellation.CancellationException
 import kotlinx.coroutines.launch
 
 /**
- * 分类维度枚举（顶部一级分类）
+ * 分类维度枚举（顶部一级分类：朝代 / 体裁 / 书阁 / 作者）
  */
 enum class CategoryDimension(val label: String) {
     DYNASTY("朝代"),
     GENRE("体裁"),
-    ANTHOLOGY("文集")
+    SHUGE("书阁"),
+    AUTHOR("作者")
 }
 
 /**
- * 中华历史朝代正统时间先后顺序索引表（从早到晚）
- * 覆盖先秦至近现代所有常见称谓与别名
+ * 书阁内部二级子标签（选集 / 典籍）
  */
-private val DYNASTY_CHRONOLOGICAL_ORDER = listOf(
-    // 1. 先秦时代（远古、三皇五帝、夏、商、西周、东周、春秋、战国）
-    "先秦", "夏代", "夏朝", "商代", "商朝", "周代", "周朝", "西周", "东周", "春秋", "战国",
-    // 2. 秦汉时代（秦朝、西汉、东汉、汉代、两汉）
-    "秦代", "秦朝", "秦", "两汉", "汉代", "汉朝", "汉", "西汉", "前汉", "东汉", "后汉",
-    // 3. 三国两晋南北朝（三国、魏晋、晋代、西晋、东晋、南北朝、南朝、北朝）
-    "三国", "魏晋", "魏晋南北朝", "晋代", "晋朝", "晋", "西晋", "东晋", "南北朝", "南朝", "北朝",
-    // 4. 隋唐五代（隋代、隋朝、唐代、唐朝、五代、五代十国）
-    "隋代", "隋朝", "隋", "唐代", "唐朝", "唐", "五代", "五代十国", "五代十国时期",
-    // 5. 宋辽金（宋代、宋朝、北宋、南宋、辽代、辽朝、金朝、金代）
-    "宋代", "宋朝", "宋", "北宋", "南宋", "辽代", "辽朝", "金朝", "金代", "金",
-    // 6. 元明清（元代、元朝、明代、明朝、清代、清朝）
-    "元代", "元朝", "元", "明代", "明朝", "明", "清代", "清朝", "清",
-    // 7. 近现代（近代、中华民国、现代、当代）
-    "近代", "民国", "现代", "当代"
-)
+enum class ShugeSubTab(val label: String) {
+    ANTHOLOGY("选集"),
+    CLASSIC("典籍")
+}
 
 /**
- * 计算朝代的历史年代序号，用于自早至晚的历史正序排序
+ * 时代筛选项数据类（对应 v0.4.0 eras 表）
  */
-internal fun getDynastyChronologicalRank(dynastyName: String): Int {
-    val clean = dynastyName.trim()
-    val directIndex = DYNASTY_CHRONOLOGICAL_ORDER.indexOf(clean)
-    if (directIndex >= 0) return directIndex
-
-    // 模糊匹配前缀或包含（例如“先秦”匹配“先秦时期”，“清”匹配“清代”）
-    val matchedIndex = DYNASTY_CHRONOLOGICAL_ORDER.indexOfFirst {
-        clean.startsWith(it) || it.startsWith(clean)
-    }
-    return if (matchedIndex >= 0) matchedIndex else 999
-}
+data class EraOption(val id: String, val label: String)
 
 /**
  * 体裁配置数据类
@@ -139,7 +120,17 @@ sealed interface CategoryUiState {
 }
 
 /**
- * 分类页面主组件（受控组件，状态由外层统一提升管理，支持朝代/体裁/选本横向滑动切换）
+ * 作者列表 Tab UI 状态定义
+ */
+sealed interface AuthorCategoryUiState {
+    data object Loading : AuthorCategoryUiState
+    data class Success(val authors: List<AuthorProfile>) : AuthorCategoryUiState
+    data object Empty : AuthorCategoryUiState
+    data class Error(val message: String) : AuthorCategoryUiState
+}
+
+/**
+ * 分类页面主组件（受控组件，状态由外层统一提升管理，支持朝代/体裁/书阁/作者横向滑动切换）
  */
 @Composable
 fun CategoryScreen(
@@ -148,28 +139,50 @@ fun CategoryScreen(
     dynastyListState: LazyListState = rememberLazyListState(),
     genreListState: LazyListState = rememberLazyListState(),
     anthologyListState: LazyListState = rememberLazyListState(),
+    authorListState: LazyListState = rememberLazyListState(),
     selectedDimension: CategoryDimension = CategoryDimension.DYNASTY,
     selectedDynasty: String = "全部",
     selectedGenre: String = "ALL",
+    selectedSubGenre: String = "ALL",
+    selectedCipai: String = "ALL",
     selectedAnthologyId: String = "",
+    selectedShugeSubTab: ShugeSubTab = ShugeSubTab.ANTHOLOGY,
+    selectedAuthorEra: String = "ALL",
     requestVersion: Long = 0L,
     onDimensionChange: (CategoryDimension) -> Unit = {},
     onDynastyChange: (String) -> Unit = {},
     onGenreChange: (String) -> Unit = {},
+    onSubGenreChange: ((String) -> Unit)? = null,
+    onCipaiChange: ((String) -> Unit)? = null,
+    onMoreCipaiClick: () -> Unit = {},
     onAnthologyChange: (String) -> Unit = {},
+    onShugeSubTabChange: ((ShugeSubTab) -> Unit)? = null,
+    onAuthorEraChange: ((String) -> Unit)? = null,
+    onAuthorClick: (String) -> Unit = {},
+    onClassicClick: (String) -> Unit = {},
+    classicNames: Set<String> = emptySet(),
     onRetry: () -> Unit = {},
     onWorkClick: (Work, List<Work>?, Rect?) -> Unit = { _, _, _ -> },
     modifier: Modifier = Modifier,
     isWorkDetailOpen: Boolean = false,
 ) {
     var anthologiesList by remember { mutableStateOf<List<Anthology>>(emptyList()) }
+    var classicsList by remember { mutableStateOf<List<ClassicBookInfo>>(emptyList()) }
+    var isClassicsLoading by remember { mutableStateOf(true) }
+    var loadedClassicNames by remember { mutableStateOf<Set<String>>(classicNames) }
     var dynastyUiState by remember { mutableStateOf<CategoryUiState>(CategoryUiState.Loading) }
     var genreUiState by remember { mutableStateOf<CategoryUiState>(CategoryUiState.Loading) }
     var anthologyUiState by remember { mutableStateOf<CategoryUiState>(CategoryUiState.Loading) }
+    var authorUiState by remember { mutableStateOf<AuthorCategoryUiState>(AuthorCategoryUiState.Loading) }
+    var authorRetryCount by remember { mutableStateOf(0) }
 
-    // 重新开放“文集”分类入口，恢复朝代、体裁、文集三大完整维度
     val visibleDimensions = remember {
-        listOf(CategoryDimension.DYNASTY, CategoryDimension.GENRE, CategoryDimension.ANTHOLOGY)
+        listOf(
+            CategoryDimension.DYNASTY,
+            CategoryDimension.GENRE,
+            CategoryDimension.SHUGE,
+            CategoryDimension.AUTHOR,
+        )
     }
     val coroutineScope = rememberCoroutineScope()
     val initialPageIndex = remember(selectedDimension) {
@@ -177,70 +190,197 @@ fun CategoryScreen(
     }
     val pagerState = rememberPagerState(initialPage = initialPageIndex) { visibleDimensions.size }
 
-    // 体裁二级分类选中状态
-    var selectedSubGenre by rememberSaveable { mutableStateOf("全部") }
+    // 体裁二级分类、词牌、书阁子标签与作者时代筛选状态（优先受控，未传回调时使用本地状态兜底）
+    var localSubGenre by rememberSaveable { mutableStateOf(selectedSubGenre) }
+    var localCipai by rememberSaveable { mutableStateOf(selectedCipai) }
+    var localShugeSubTab by rememberSaveable { mutableStateOf(selectedShugeSubTab) }
+    var localAuthorEra by rememberSaveable { mutableStateOf(selectedAuthorEra) }
 
-    // 文集内按返回键返回文集目录列表，当作品详情页打开时禁用此拦截，保障详情返回优先退出详情页
-    BackHandler(enabled = !isWorkDetailOpen && selectedDimension == CategoryDimension.ANTHOLOGY && selectedAnthologyId.isNotBlank()) {
+    val activeSubGenre = if (onSubGenreChange != null) selectedSubGenre else localSubGenre
+    val activeCipai = if (onCipaiChange != null) selectedCipai else localCipai
+    val activeShugeSubTab = if (onShugeSubTabChange != null) selectedShugeSubTab else localShugeSubTab
+    val activeAuthorEra = if (onAuthorEraChange != null) selectedAuthorEra else localAuthorEra
+
+    val updateSubGenre: (String) -> Unit = { newVal ->
+        if (onSubGenreChange != null) onSubGenreChange(newVal) else localSubGenre = newVal
+    }
+    val updateCipai: (String) -> Unit = { newVal ->
+        if (onCipaiChange != null) onCipaiChange(newVal) else localCipai = newVal
+    }
+    val updateShugeSubTab: (ShugeSubTab) -> Unit = { newTab ->
+        if (onShugeSubTabChange != null) onShugeSubTabChange(newTab) else localShugeSubTab = newTab
+    }
+    val updateAuthorEra: (String) -> Unit = { newEra ->
+        if (onAuthorEraChange != null) onAuthorEraChange(newEra) else localAuthorEra = newEra
+    }
+
+    // 书阁-选集内按返回键返回选集目录列表，当作品详情页打开时禁用此拦截，保障详情返回优先退出详情页
+    BackHandler(
+        enabled = !isWorkDetailOpen &&
+            selectedDimension == CategoryDimension.SHUGE &&
+            activeShugeSubTab == ShugeSubTab.ANTHOLOGY &&
+            selectedAnthologyId.isNotBlank(),
+    ) {
         onAnthologyChange("")
     }
 
-    // 初始异步加载选本定义列表，供文集目录展示
-    LaunchedEffect(Unit) {
+    var eraOptions by remember { mutableStateOf<List<EraOption>>(listOf(EraOption("ALL", "全部"))) }
+    var genreOptions by remember { mutableStateOf<List<GenreOption>>(listOf(GenreOption("ALL", "全部"))) }
+    var subGenreOptions by remember { mutableStateOf<List<GenreOption>>(emptyList()) }
+    var allCipais by remember { mutableStateOf<List<CipaiInfo>>(emptyList()) }
+
+    // 初始异步加载 12 时代、5 大一级体裁（文在赋前）、词牌字典、选本与典籍列表
+    LaunchedEffect(repository) {
+        try {
+            val eras = repository.getEras()
+            if (eras.isNotEmpty()) {
+                eraOptions = listOf(EraOption("ALL", "全部")) + eras.map { EraOption(it.id, it.name) }
+            }
+        } catch (e: Exception) {
+            AppLogger.e("CategoryScreen", "加载时代列表失败: ${e.message}", e)
+        }
+        try {
+            val primaryGenres = repository.getGenres(level = 1)
+            if (primaryGenres.isNotEmpty()) {
+                val sorted = sortPrimaryGenreOptions(primaryGenres.map { GenreOption(it.id, it.name) })
+                genreOptions = listOf(GenreOption("ALL", "全部")) + sorted
+            }
+        } catch (e: Exception) {
+            AppLogger.e("CategoryScreen", "加载一级体裁失败: ${e.message}", e)
+        }
+        try {
+            allCipais = repository.getAllCipais()
+        } catch (e: Exception) {
+            AppLogger.e("CategoryScreen", "加载词牌字典失败: ${e.message}", e)
+        }
         try {
             anthologiesList = repository.getAnthologies()
         } catch (e: Exception) {
             AppLogger.e("CategoryScreen", "加载选本列表定义失败: ${e.message}", e)
         }
+        try {
+            isClassicsLoading = true
+            classicsList = repository.getAllClassics()
+        } catch (e: Exception) {
+            AppLogger.e("CategoryScreen", "加载典籍列表失败: ${e.message}", e)
+        } finally {
+            isClassicsLoading = false
+        }
+        if (classicNames.isEmpty()) {
+            try {
+                loadedClassicNames = repository.getAllClassicNames()
+            } catch (_: Exception) {
+                // 保持空集合兜底
+            }
+        } else {
+            loadedClassicNames = classicNames
+        }
     }
 
-    // 动态提取已有作品中存在的全部朝代并去重，严格按中华历史年代从早到晚排序
-    val dynastyOptions = remember(works) {
-        val list = mutableListOf("全部")
-        val uniqueDynasties = works
-            .map { it.dynasty }
-            .filter { it.isNotBlank() }
-            .distinct()
-            .sortedWith(
-                compareBy(
-                    { getDynastyChronologicalRank(it) },
-                    { it }
-                )
+    // 4. 作者 Tab 列表加载（支持按 12 时代筛选）
+    LaunchedEffect(repository, activeAuthorEra, authorRetryCount) {
+        authorUiState = AuthorCategoryUiState.Loading
+        try {
+            val targetEra = activeAuthorEra.takeUnless { it == "ALL" || it == "全部" || it.isBlank() }
+            val authors = repository.getAuthorsWithWorkCount(eraId = targetEra)
+            authorUiState = if (authors.isEmpty()) {
+                AuthorCategoryUiState.Empty
+            } else {
+                AuthorCategoryUiState.Success(authors)
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            AppLogger.e("CategoryScreen", "加载作者列表失败: ${e.message}", e)
+            authorUiState = AuthorCategoryUiState.Error(e.message ?: "加载作者列表失败")
+        }
+    }
+
+    // 兜底：若仓储未提供时代/体裁字典，则从 works 提取去重朝代与体裁
+    val resolvedEraOptions = remember(eraOptions, works) {
+        if (eraOptions.size > 1) {
+            eraOptions
+        } else {
+            val fallback = works.map { it.dynasty.trim() }.filter { it.isNotEmpty() }.distinct()
+            listOf(EraOption("ALL", "全部")) + fallback.map { EraOption(it, it) }
+        }
+    }
+
+    val resolvedGenreOptions = remember(genreOptions, works) {
+        if (genreOptions.size > 1) {
+            genreOptions
+        } else {
+            val fallback = sortPrimaryGenreOptions(
+                works.map { it.genre }.distinct().map { GenreOption(it.code, it.displayName) }
             )
-        list.addAll(uniqueDynasties)
-        list
+            listOf(GenreOption("ALL", "全部")) + fallback
+        }
     }
 
-    // 体裁选项配置
-    val genreOptions = remember {
-        listOf(
-            GenreOption("ALL", "全部"),
-            GenreOption("poem", "诗"),
-            GenreOption("ci", "词"),
-            GenreOption("qu", "曲"),
-            GenreOption("wen", "文"),
-        )
+    val popularCipaiOptions = remember(allCipais) {
+        val byName = allCipais.associateBy { it.name }
+        listOf(GenreOption("ALL", "全部")) +
+            POPULAR_CIPAI_NAMES.map { name ->
+                GenreOption(code = byName[name]?.id ?: name, label = name)
+            } +
+            listOf(GenreOption(MORE_CIPAI_CODE, "更多"))
     }
 
-    // 1. 朝代作品加载：优先利用外层已装载的轻量作品集合在内存中极速过滤，消除重复 DB 查询
-    LaunchedEffect(requestVersion, selectedDynasty, works) {
-        if (works.isNotEmpty()) {
-            val results = withContext(Dispatchers.Default) {
-                if (selectedDynasty == "全部") {
-                    works
+    val activeCipaiDisplayName = remember(activeCipai, allCipais, popularCipaiOptions) {
+        if (activeCipai == "ALL" || activeCipai.isBlank()) {
+            null
+        } else {
+            popularCipaiOptions.firstOrNull { it.code == activeCipai || it.label == activeCipai }?.label
+                ?: allCipais.firstOrNull { it.id == activeCipai || it.name == activeCipai }?.name
+                ?: activeCipai
+        }
+    }
+
+    // 根据选中的一级体裁 ID 从仓储加载二级体裁（选中“词”时不展示小令/中调/长调，改用常用词牌）
+    LaunchedEffect(repository, selectedGenre) {
+        val isAllPrimary = selectedGenre == "ALL" || selectedGenre == "全部" || selectedGenre.isBlank()
+        if (isAllPrimary || isCiGenreCode(selectedGenre)) {
+            subGenreOptions = emptyList()
+        } else {
+            try {
+                val secondaries = repository.getGenres(parentId = selectedGenre)
+                subGenreOptions = if (secondaries.isEmpty()) {
+                    emptyList()
                 } else {
-                    works.filter { work ->
-                        val d = work.dynasty.trim()
-                        d == selectedDynasty || d == "${selectedDynasty}代" || d == "${selectedDynasty}朝" || selectedDynasty.startsWith(d)
-                    }
+                    listOf(GenreOption("ALL", "全部")) + secondaries.map { GenreOption(it.id, it.name) }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                AppLogger.e("CategoryScreen", "加载二级体裁失败: ${e.message}", e)
+                subGenreOptions = emptyList()
+            }
+        }
+    }
+
+    // 1. 时代作品加载：全部展示外层已装载集合，选中具体时代时直接调用 getWorksByEraId（非时代字典仓储回退按朝代筛选）
+    LaunchedEffect(requestVersion, selectedDynasty, works) {
+        val isAll = selectedDynasty == "全部" || selectedDynasty == "ALL" || selectedDynasty.isBlank()
+        if (isAll) {
+            if (works.isNotEmpty()) {
+                dynastyUiState = CategoryUiState.Success(works)
+            } else {
+                dynastyUiState = CategoryUiState.Loading
+                try {
+                    val results = repository.getWorkList().map { it.toWork() }
+                    dynastyUiState = if (results.isEmpty()) CategoryUiState.Empty else CategoryUiState.Success(results)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    AppLogger.e("CategoryScreen", "加载全部作品失败: ${e.message}", e)
+                    dynastyUiState = CategoryUiState.Error(e.message ?: "加载作品失败")
                 }
             }
-            dynastyUiState = if (results.isEmpty()) CategoryUiState.Empty else CategoryUiState.Success(results)
         } else {
             dynastyUiState = CategoryUiState.Loading
             try {
-                val results = if (selectedDynasty == "全部") {
-                    repository.getWorkList().map { it.toWork() }
+                val results = if (eraOptions.size > 1 || selectedDynasty.startsWith("era_")) {
+                    repository.getWorksByEraId(selectedDynasty)
                 } else {
                     repository.getWorksByDynasty(selectedDynasty)
                 }
@@ -248,43 +388,49 @@ fun CategoryScreen(
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                AppLogger.e("CategoryScreen", "加载朝代分类失败: ${e.message}", e)
-                dynastyUiState = CategoryUiState.Error(e.message ?: "加载朝代作品失败")
+                AppLogger.e("CategoryScreen", "加载时代分类失败: ${e.message}", e)
+                dynastyUiState = CategoryUiState.Error(e.message ?: "加载时代作品失败")
             }
         }
     }
 
-    // 2. 体裁作品加载：结合一级体裁与二级细分在内存中极速过滤
-    LaunchedEffect(requestVersion, selectedGenre, selectedSubGenre, works) {
-        if (works.isNotEmpty()) {
-            val results = withContext(Dispatchers.Default) {
-                val baseList = if (selectedGenre == "ALL" || selectedGenre == "全部") {
-                    works
-                } else {
-                    works.filter { work ->
-                        work.genre.code.equals(selectedGenre, ignoreCase = true)
-                    }
-                }
-                if (selectedSubGenre == "全部" || selectedGenre == "ALL") {
-                    baseList
-                } else {
-                    baseList.filter { matchSubGenre(it, selectedGenre, selectedSubGenre) }
+    // 2. 体裁作品加载：选中“词”且选中具体词牌时按词牌筛选，其余按体裁/二级体裁筛选
+    LaunchedEffect(requestVersion, selectedGenre, activeSubGenre, activeCipai, works) {
+        val isAllPrimary = selectedGenre == "ALL" || selectedGenre == "全部" || selectedGenre.isBlank()
+        val isAllSub = activeSubGenre == "ALL" || activeSubGenre == "全部" || activeSubGenre.isBlank()
+        val isAllCipai = activeCipai == "ALL" || activeCipai == "全部" || activeCipai.isBlank()
+
+        if (isAllPrimary) {
+            if (works.isNotEmpty()) {
+                genreUiState = CategoryUiState.Success(works)
+            } else {
+                genreUiState = CategoryUiState.Loading
+                try {
+                    val results = repository.getWorkList().map { it.toWork() }
+                    genreUiState = if (results.isEmpty()) CategoryUiState.Empty else CategoryUiState.Success(results)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    AppLogger.e("CategoryScreen", "加载全部体裁作品失败: ${e.message}", e)
+                    genreUiState = CategoryUiState.Error(e.message ?: "加载体裁作品失败")
                 }
             }
-            genreUiState = if (results.isEmpty()) CategoryUiState.Empty else CategoryUiState.Success(results)
-        } else {
+        } else if (isCiGenreCode(selectedGenre) && !isAllCipai) {
             genreUiState = CategoryUiState.Loading
             try {
-                val baseList = if (selectedGenre == "ALL" || selectedGenre == "全部") {
-                    repository.getWorkList().map { it.toWork() }
-                } else {
-                    repository.getWorksByGenre(selectedGenre)
-                }
-                val results = if (selectedSubGenre == "全部" || selectedGenre == "ALL") {
-                    baseList
-                } else {
-                    baseList.filter { matchSubGenre(it, selectedGenre, selectedSubGenre) }
-                }
+                val results = repository.getWorksByCipai(activeCipai)
+                genreUiState = if (results.isEmpty()) CategoryUiState.Empty else CategoryUiState.Success(results)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                AppLogger.e("CategoryScreen", "加载词牌作品失败: ${e.message}", e)
+                genreUiState = CategoryUiState.Error(e.message ?: "加载词牌作品失败")
+            }
+        } else {
+            val targetGenreId = if (isAllSub) selectedGenre else activeSubGenre
+            genreUiState = CategoryUiState.Loading
+            try {
+                val results = repository.getWorksByGenre(targetGenreId)
                 genreUiState = if (results.isEmpty()) CategoryUiState.Empty else CategoryUiState.Success(results)
             } catch (e: CancellationException) {
                 throw e
@@ -319,18 +465,20 @@ fun CategoryScreen(
         }
     }
 
-    // 页面滑动与顶部维度状态双向同步
-    LaunchedEffect(pagerState.currentPage) {
-        val newDim = visibleDimensions.getOrNull(pagerState.currentPage) ?: CategoryDimension.DYNASTY
-        if (selectedDimension != newDim) {
-            onDimensionChange(newDim)
+    // 页面滑动与顶部维度状态双向同步（仅在滑动稳定后回写，避免跨页动画经过中间页时反向拉回）
+    LaunchedEffect(pagerState.settledPage, pagerState.isScrollInProgress) {
+        if (!pagerState.isScrollInProgress) {
+            val newDim = visibleDimensions.getOrNull(pagerState.settledPage) ?: CategoryDimension.DYNASTY
+            if (selectedDimension != newDim) {
+                onDimensionChange(newDim)
+            }
         }
     }
 
     LaunchedEffect(selectedDimension) {
         val targetIndex = visibleDimensions.indexOf(selectedDimension)
         if (targetIndex >= 0 && pagerState.currentPage != targetIndex) {
-            pagerState.scrollToPage(targetIndex)
+            pagerState.animateScrollToPage(targetIndex)
         }
     }
 
@@ -339,7 +487,7 @@ fun CategoryScreen(
             .fillMaxSize()
             .statusBarsPadding(),
     ) {
-        // 1. 一级分类维度切换（朝代 / 体裁 / 文集）固定置顶
+        // 1. 一级分类维度切换（朝代 / 体裁 / 书阁 / 作者）固定置顶
         PrimaryTabRow(
             selectedTabIndex = pagerState.currentPage,
             containerColor = Color.Transparent,
@@ -351,8 +499,10 @@ fun CategoryScreen(
                     selected = pagerState.currentPage == index,
                     onClick = {
                         AppLogger.interaction("CategoryScreen", "DimensionTab", "Click", "SUCCESS", "切换分类维度: ${dimension.label}")
-                        coroutineScope.launch {
-                            pagerState.animateScrollToPage(index)
+                        if (pagerState.currentPage != index) {
+                            coroutineScope.launch {
+                                pagerState.animateScrollToPage(index)
+                            }
                         }
                         onDimensionChange(dimension)
                     },
@@ -367,7 +517,7 @@ fun CategoryScreen(
             }
         }
 
-        // 2. 横向滑动分页区域（朝代 / 体裁 / 文集，每个页面独立筛选条件与滚动位置）
+        // 2. 横向滑动分页区域（朝代 / 体裁 / 书阁 / 作者，每个页面独立筛选条件与滚动位置）
         HorizontalPager(
             state = pagerState,
             modifier = Modifier
@@ -377,7 +527,7 @@ fun CategoryScreen(
             when (visibleDimensions[page]) {
                 CategoryDimension.DYNASTY -> {
                     DynastyPage(
-                        dynastyOptions = dynastyOptions,
+                        eraOptions = resolvedEraOptions,
                         selectedDynasty = selectedDynasty,
                         onDynastyChange = onDynastyChange,
                         uiState = dynastyUiState,
@@ -388,29 +538,52 @@ fun CategoryScreen(
                 }
                 CategoryDimension.GENRE -> {
                     GenrePage(
-                        genreOptions = genreOptions,
+                        genreOptions = resolvedGenreOptions,
                         selectedGenre = selectedGenre,
                         onGenreChange = { newGenre ->
                             onGenreChange(newGenre)
-                            selectedSubGenre = "全部"
+                            updateSubGenre("ALL")
+                            updateCipai("ALL")
                         },
-                        selectedSubGenre = selectedSubGenre,
-                        onSubGenreChange = { selectedSubGenre = it },
+                        subGenreOptions = subGenreOptions,
+                        selectedSubGenre = activeSubGenre,
+                        onSubGenreChange = updateSubGenre,
+                        cipaiOptions = popularCipaiOptions,
+                        selectedCipai = activeCipai,
+                        selectedCipaiLabel = activeCipaiDisplayName,
+                        onCipaiChange = updateCipai,
+                        onMoreCipaiClick = onMoreCipaiClick,
                         uiState = genreUiState,
                         listState = genreListState,
                         onRetry = onRetry,
                         onWorkClick = onWorkClick,
                     )
                 }
-                CategoryDimension.ANTHOLOGY -> {
-                    AnthologyPage(
+                CategoryDimension.SHUGE -> {
+                    ShugePage(
+                        selectedSubTab = activeShugeSubTab,
+                        onSubTabChange = updateShugeSubTab,
                         anthologiesList = anthologiesList,
                         selectedAnthologyId = selectedAnthologyId,
                         onAnthologyChange = onAnthologyChange,
-                        uiState = anthologyUiState,
-                        listState = anthologyListState,
+                        anthologyUiState = anthologyUiState,
+                        classicsList = classicsList,
+                        isClassicsLoading = isClassicsLoading,
+                        onClassicClick = onClassicClick,
                         onRetry = onRetry,
                         onWorkClick = onWorkClick,
+                    )
+                }
+                CategoryDimension.AUTHOR -> {
+                    AuthorPage(
+                        eraOptions = resolvedEraOptions,
+                        selectedEraId = activeAuthorEra,
+                        onEraChange = updateAuthorEra,
+                        uiState = authorUiState,
+                        listState = authorListState,
+                        classicNames = loadedClassicNames,
+                        onRetry = { authorRetryCount++ },
+                        onAuthorClick = onAuthorClick,
                     )
                 }
             }
@@ -446,6 +619,7 @@ fun CategoryScreen(
     dynastyListState = listState,
     genreListState = listState,
     anthologyListState = listState,
+    authorListState = listState,
     selectedDimension = selectedDimension,
     selectedDynasty = selectedDynasty,
     selectedGenre = selectedGenre,
@@ -462,34 +636,74 @@ fun CategoryScreen(
 
 @Composable
 private fun RenderDynastyChip(
-    dynasty: String,
+    era: EraOption,
     selectedDynasty: String,
     width: Dp,
+    logWidgetName: String = "EraChip",
     onDynastyChange: (String) -> Unit,
 ) {
-    val isSelected = selectedDynasty == dynasty
-    val displayLabel = when {
-        dynasty == "全部" -> "全部"
-        dynasty in listOf("先秦", "两汉", "魏晋", "南北朝", "三国", "春秋", "战国", "近代", "现代", "当代", "近现代") -> dynasty
-        dynasty.endsWith("代") || dynasty.endsWith("朝") -> dynasty
-        else -> "${dynasty}代"
-    }
+    val isSelected = selectedDynasty == era.id ||
+        (era.id == "ALL" && (selectedDynasty == "全部" || selectedDynasty.isBlank()))
     CategoryTabChip(
-        label = displayLabel,
+        label = era.label,
         isSelected = isSelected,
         width = width,
         height = 32.dp,
-        fontSize = if (displayLabel.length >= 3) 11.sp else 12.5.sp,
+        fontSize = if (era.label.length >= 3) 11.sp else 12.5.sp,
         onClick = {
-            AppLogger.interaction("CategoryScreen", "DynastyChip", "Click", "SUCCESS", "选择朝代: $dynasty")
-            onDynastyChange(dynasty)
+            AppLogger.interaction("CategoryScreen", logWidgetName, "Click", "SUCCESS", "选择时代: ${era.label} (${era.id})")
+            onDynastyChange(era.id)
         },
     )
 }
 
 @Composable
+private fun EraFilterGrid(
+    eraOptions: List<EraOption>,
+    selectedEraId: String,
+    onEraChange: (String) -> Unit,
+    logWidgetName: String = "EraChip",
+) {
+    // 自适应三行布局（每行 5 个居中等宽标签，显示“全部”+12历史时代）
+    BoxWithConstraints(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 12.dp, vertical = 8.dp),
+    ) {
+        val totalWidth = maxWidth
+        val horizontalSpacing = 6.dp
+        val verticalSpacing = 6.dp
+        val columns = 5
+        val itemWidth = (totalWidth - horizontalSpacing * (columns - 1)) / columns
+        val rows = eraOptions.chunked(columns)
+
+        Column(
+            verticalArrangement = Arrangement.spacedBy(verticalSpacing),
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            rows.forEach { rowItems ->
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(horizontalSpacing),
+                ) {
+                    rowItems.forEach { era ->
+                        RenderDynastyChip(
+                            era = era,
+                            selectedDynasty = selectedEraId,
+                            width = itemWidth,
+                            logWidgetName = logWidgetName,
+                            onDynastyChange = onEraChange,
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
 private fun DynastyPage(
-    dynastyOptions: List<String>,
+    eraOptions: List<EraOption>,
     selectedDynasty: String,
     onDynastyChange: (String) -> Unit,
     uiState: CategoryUiState,
@@ -498,55 +712,12 @@ private fun DynastyPage(
     onWorkClick: (Work, List<Work>?, Rect?) -> Unit,
 ) {
     Column(modifier = Modifier.fillMaxSize()) {
-        // 自适应三行布局（5+5+5）：彻底取消横向滚动，每行 5 个居中等宽标签，杜绝与页面滑动冲突
-        BoxWithConstraints(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 12.dp, vertical = 8.dp),
-        ) {
-            val totalWidth = maxWidth
-            val horizontalSpacing = 6.dp
-            val verticalSpacing = 6.dp
-            val columns = 5
-            val itemWidth = (totalWidth - horizontalSpacing * (columns - 1)) / columns
-
-            val row1Items = dynastyOptions.take(5)
-            val row2Items = dynastyOptions.drop(5).take(5)
-            val row3Items = dynastyOptions.drop(10).take(5)
-
-            Column(
-                verticalArrangement = Arrangement.spacedBy(verticalSpacing),
-                modifier = Modifier.fillMaxWidth(),
-            ) {
-                // 第一行 (全部, 先秦, 两汉, 魏晋, 南北朝)
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(horizontalSpacing),
-                ) {
-                    row1Items.forEach { dynasty ->
-                        RenderDynastyChip(dynasty, selectedDynasty, itemWidth, onDynastyChange)
-                    }
-                }
-                // 第二行 (隋代, 唐代, 五代, 宋代, 金朝)
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(horizontalSpacing),
-                ) {
-                    row2Items.forEach { dynasty ->
-                        RenderDynastyChip(dynasty, selectedDynasty, itemWidth, onDynastyChange)
-                    }
-                }
-                // 第三行 (元代, 明代, 清代, 近现代, 当代)
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(horizontalSpacing),
-                ) {
-                    row3Items.forEach { dynasty ->
-                        RenderDynastyChip(dynasty, selectedDynasty, itemWidth, onDynastyChange)
-                    }
-                }
-            }
-        }
+        EraFilterGrid(
+            eraOptions = eraOptions,
+            selectedEraId = selectedDynasty,
+            onEraChange = onDynastyChange,
+            logWidgetName = "EraChip",
+        )
 
         Box(
             modifier = Modifier
@@ -594,65 +765,190 @@ private fun DynastyPage(
     }
 }
 
+private const val MORE_CIPAI_CODE = "__MORE_CIPAI__"
+
+private val POPULAR_CIPAI_NAMES = listOf(
+    "水调歌头", "念奴娇", "蝶恋花", "浣溪沙",
+    "菩萨蛮", "鹧鸪天", "临江仙", "虞美人",
+    "清平乐", "如梦令", "满江红", "沁园春",
+    "江城子", "西江月", "水龙吟", "贺新郎",
+    "采桑子", "减字木兰花", "卜算子", "玉楼春",
+    "渔家傲", "踏莎行", "满庭芳", "定风波",
+    "浪淘沙", "青玉案", "诉衷情", "长相思",
+    "齐天乐", "南乡子", "点绛唇", "南歌子",
+    "生查子", "木兰花慢", "酒泉子", "更漏子",
+    "好事近", "谒金门",
+)
+
+private fun isCiGenreCode(code: String): Boolean {
+    val trimmed = code.trim().lowercase()
+    return trimmed == "g_ci" || trimmed == "ci" || trimmed == "词"
+}
+
+private fun sortPrimaryGenreOptions(options: List<GenreOption>): List<GenreOption> {
+    fun rank(option: GenreOption): Int {
+        val code = option.code.trim().lowercase()
+        return when {
+            code == "g_shi" || code == "poem" || option.label == "诗" -> 1
+            code == "g_ci" || code == "ci" || option.label == "词" -> 2
+            code == "g_qu" || code == "qu" || option.label == "曲" -> 3
+            code == "g_wen" || code == "wen" || option.label == "文" -> 4
+            code == "g_fu" || option.label == "赋" -> 5
+            else -> 99
+        }
+    }
+    return options.sortedBy(::rank)
+}
+
 @Composable
 private fun GenrePage(
     genreOptions: List<GenreOption>,
     selectedGenre: String,
     onGenreChange: (String) -> Unit,
+    subGenreOptions: List<GenreOption>,
     selectedSubGenre: String,
     onSubGenreChange: (String) -> Unit,
+    cipaiOptions: List<GenreOption>,
+    selectedCipai: String,
+    selectedCipaiLabel: String?,
+    onCipaiChange: (String) -> Unit,
+    onMoreCipaiClick: () -> Unit,
     uiState: CategoryUiState,
     listState: LazyListState,
     onRetry: () -> Unit,
     onWorkClick: (Work, List<Work>?, Rect?) -> Unit,
 ) {
+    val isCiSelected = isCiGenreCode(selectedGenre)
+
     Column(modifier = Modifier.fillMaxSize()) {
-        // 1. 一级体裁选择：全部、诗、词、曲、文（等宽自适应布局，彻底取消横向滚动）
+        // 1. 一级体裁选择：两行三列（全部/诗/词，曲/文/赋，文在赋前）
         BoxWithConstraints(
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(horizontal = 12.dp, vertical = 6.dp),
         ) {
             val totalWidth = maxWidth
-            val spacing = 8.dp
-            val count = genreOptions.size
-            val itemWidth = (totalWidth - spacing * (count - 1)) / count
+            val hSpacing = 6.dp
+            val vSpacing = 5.dp
+            val columns = 3
+            val itemWidth = (totalWidth - hSpacing * (columns - 1)) / columns
+            val rows = genreOptions.chunked(columns)
 
-            Row(
+            Column(
+                verticalArrangement = Arrangement.spacedBy(vSpacing),
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(spacing),
-                verticalAlignment = Alignment.CenterVertically,
             ) {
-                genreOptions.forEach { option ->
-                    val isSelected = selectedGenre == option.code
-                    CategoryTabChip(
-                        label = option.label,
-                        isSelected = isSelected,
-                        width = itemWidth,
-                        height = 34.dp,
-                        fontSize = 13.sp,
-                        onClick = {
-                            AppLogger.interaction("CategoryScreen", "GenrePrimaryChip", "Click", "SUCCESS", "选择一级体裁: ${option.label}")
-                            onGenreChange(option.code)
-                            onSubGenreChange("全部")
-                        },
-                    )
+                rows.forEach { rowItems ->
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(hSpacing),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        rowItems.forEach { option ->
+                            val isSelected = selectedGenre == option.code ||
+                                (option.code == "ALL" && (selectedGenre == "全部" || selectedGenre.isBlank()))
+                            CategoryTabChip(
+                                label = option.label,
+                                isSelected = isSelected,
+                                width = itemWidth,
+                                height = 33.dp,
+                                fontSize = 13.sp,
+                                onClick = {
+                                    AppLogger.interaction("CategoryScreen", "GenrePrimaryChip", "Click", "SUCCESS", "选择一级体裁: ${option.label} (${option.code})")
+                                    onGenreChange(option.code)
+                                    onSubGenreChange("ALL")
+                                    onCipaiChange("ALL")
+                                },
+                            )
+                        }
+                    }
                 }
             }
         }
 
-        // 2. 二级分类自适应选择区（当选中 诗、词、曲、文 时展示对应二级分类）
-        val subOptions = remember(selectedGenre) {
-            when (selectedGenre) {
-                "poem" -> listOf("全部", "五言绝句", "七言绝句", "五言律诗", "七言律诗", "五言古诗", "七言古诗", "乐府", "其他")
-                "ci" -> listOf("全部", "水调歌头", "念奴娇", "浣溪沙", "鹧鸪天", "临江仙", "虞美人", "蝶恋花", "其他词牌")
-                "qu" -> listOf("全部", "小令", "散曲", "套数", "其他")
-                "wen" -> listOf("全部", "赋", "序", "记", "论", "书信", "表奏", "其他古文")
-                else -> emptyList()
-            }
-        }
+        // 2. 二级标签区：选中“词”时展示 全部 + 38个常用词牌 + 更多（一行四个）；其余体裁展示数据库二级体裁
+        if (isCiSelected) {
+            BoxWithConstraints(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 316.dp)
+                    .verticalScroll(rememberScrollState())
+                    .padding(horizontal = 12.dp, vertical = 4.dp),
+            ) {
+                val totalWidth = maxWidth
+                val hSpacing = 6.dp
+                val vSpacing = 5.dp
+                val columns = 4
+                val itemWidth = (totalWidth - hSpacing * (columns - 1)) / columns
+                val rows = cipaiOptions.chunked(columns)
 
-        if (subOptions.isNotEmpty()) {
+                Column(
+                    verticalArrangement = Arrangement.spacedBy(vSpacing),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    rows.forEach { rowItems ->
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(hSpacing),
+                        ) {
+                            rowItems.forEach { cipai ->
+                                val isCipaiSelected = when (cipai.code) {
+                                    MORE_CIPAI_CODE -> false
+                                    "ALL" -> selectedCipai == "ALL" || selectedCipai == "全部" || selectedCipai.isBlank()
+                                    else -> selectedCipai == cipai.code || selectedCipai == cipai.label
+                                }
+                                CategoryTabChip(
+                                    label = cipai.label,
+                                    isSelected = isCipaiSelected,
+                                    width = itemWidth,
+                                    height = 28.dp,
+                                    fontSize = if (cipai.label.length >= 5) 10.sp else 11.5.sp,
+                                    onClick = {
+                                        if (cipai.code == MORE_CIPAI_CODE) {
+                                            AppLogger.interaction("CategoryScreen", "MoreCipaiChip", "Click", "SUCCESS", "点击更多词牌占位页")
+                                            onMoreCipaiClick()
+                                        } else {
+                                            AppLogger.interaction("CategoryScreen", "CipaiChip", "Click", "SUCCESS", "选择词牌: ${cipai.label} (${cipai.code})")
+                                            onCipaiChange(cipai.code)
+                                        }
+                                    },
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 若从详情页跳转而来的词牌不在常用 38 词牌中，展示当前词牌提示条以便确认与清除
+            val isInPopular = cipaiOptions.any {
+                it.code != MORE_CIPAI_CODE && (it.code == selectedCipai || it.label == selectedCipai)
+            }
+            if (!isInPopular && !selectedCipaiLabel.isNullOrBlank()) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 4.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = "当前词牌：$selectedCipaiLabel",
+                        fontSize = 12.5.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = MaterialTheme.colorScheme.primary,
+                    )
+                    Text(
+                        text = "清除筛选",
+                        fontSize = 12.sp,
+                        color = MaterialTheme.colorScheme.outline,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(6.dp))
+                            .clickable { onCipaiChange("ALL") }
+                            .padding(horizontal = 8.dp, vertical = 2.dp),
+                    )
+                }
+            }
+        } else if (subGenreOptions.isNotEmpty()) {
             BoxWithConstraints(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -661,49 +957,36 @@ private fun GenrePage(
                 val totalWidth = maxWidth
                 val hSpacing = 6.dp
                 val vSpacing = 5.dp
-                val columns = maxOf(1, (subOptions.size + 1) / 2)
+                val columns = if (subGenreOptions.size <= 5) {
+                    subGenreOptions.size
+                } else {
+                    maxOf(1, (subGenreOptions.size + 1) / 2)
+                }
                 val itemWidth = (totalWidth - hSpacing * (columns - 1)) / columns
 
-                val row1 = subOptions.take(columns)
-                val row2 = subOptions.drop(columns)
+                val rows = subGenreOptions.chunked(columns)
 
                 Column(
                     verticalArrangement = Arrangement.spacedBy(vSpacing),
                     modifier = Modifier.fillMaxWidth(),
                 ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(hSpacing),
-                    ) {
-                        row1.forEach { sub ->
-                            CategoryTabChip(
-                                label = sub,
-                                isSelected = selectedSubGenre == sub,
-                                width = itemWidth,
-                                height = 30.dp,
-                                fontSize = if (sub.length >= 4) 10.sp else 11.5.sp,
-                                onClick = {
-                                    AppLogger.interaction("CategoryScreen", "GenreSubChip", "Click", "SUCCESS", "选择二级体裁: $sub")
-                                    onSubGenreChange(sub)
-                                },
-                            )
-                        }
-                    }
-                    if (row2.isNotEmpty()) {
+                    rows.forEach { rowItems ->
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.spacedBy(hSpacing),
                         ) {
-                            row2.forEach { sub ->
+                            rowItems.forEach { sub ->
+                                val isSubSelected = selectedSubGenre == sub.code ||
+                                    (sub.code == "ALL" && (selectedSubGenre == "全部" || selectedSubGenre.isBlank()))
                                 CategoryTabChip(
-                                    label = sub,
-                                    isSelected = selectedSubGenre == sub,
+                                    label = sub.label,
+                                    isSelected = isSubSelected,
                                     width = itemWidth,
                                     height = 30.dp,
-                                    fontSize = if (sub.length >= 4) 10.sp else 11.5.sp,
+                                    fontSize = if (sub.label.length >= 4) 10.sp else 11.5.sp,
                                     onClick = {
-                                        AppLogger.interaction("CategoryScreen", "GenreSubChip", "Click", "SUCCESS", "选择二级体裁: $sub")
-                                        onSubGenreChange(sub)
+                                        AppLogger.interaction("CategoryScreen", "GenreSubChip", "Click", "SUCCESS", "选择二级体裁: ${sub.label} (${sub.code})")
+                                        onSubGenreChange(sub.code)
                                     },
                                 )
                             }
@@ -823,12 +1106,372 @@ internal fun sortAnthologiesForCatalog(list: List<Anthology>): List<Anthology> {
 }
 
 @Composable
+private fun ShugePage(
+    selectedSubTab: ShugeSubTab,
+    onSubTabChange: (ShugeSubTab) -> Unit,
+    anthologiesList: List<Anthology>,
+    selectedAnthologyId: String,
+    onAnthologyChange: (String) -> Unit,
+    anthologyUiState: CategoryUiState,
+    classicsList: List<ClassicBookInfo>,
+    isClassicsLoading: Boolean,
+    onClassicClick: (String) -> Unit,
+    onRetry: () -> Unit,
+    onWorkClick: (Work, List<Work>?, Rect?) -> Unit,
+) {
+    val isInAnthologyDetail = selectedSubTab == ShugeSubTab.ANTHOLOGY && selectedAnthologyId.isNotBlank()
+
+    Column(modifier = Modifier.fillMaxSize()) {
+        // 进入具体选集详情时由顶部“← 全部选集”返回，目录层级展示【选集 / 典籍】双子 Tab
+        if (!isInAnthologyDetail) {
+            BoxWithConstraints(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
+            ) {
+                val horizontalSpacing = 8.dp
+                val itemWidth = (maxWidth - horizontalSpacing) / 2
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(horizontalSpacing),
+                ) {
+                    ShugeSubTab.entries.forEach { subTab ->
+                        CategoryTabChip(
+                            label = subTab.label,
+                            isSelected = selectedSubTab == subTab,
+                            width = itemWidth,
+                            height = 33.dp,
+                            fontSize = 13.sp,
+                            onClick = {
+                                AppLogger.interaction("CategoryScreen", "ShugeSubTab", "Click", "SUCCESS", "切换书阁子标签: ${subTab.label}")
+                                onSubTabChange(subTab)
+                            },
+                        )
+                    }
+                }
+            }
+        }
+
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .weight(1f),
+        ) {
+            when (selectedSubTab) {
+                ShugeSubTab.ANTHOLOGY -> {
+                    AnthologyPage(
+                        anthologiesList = anthologiesList,
+                        selectedAnthologyId = selectedAnthologyId,
+                        onAnthologyChange = onAnthologyChange,
+                        uiState = anthologyUiState,
+                        onRetry = onRetry,
+                        onWorkClick = onWorkClick,
+                    )
+                }
+                ShugeSubTab.CLASSIC -> {
+                    ClassicCatalogPage(
+                        classicsList = classicsList,
+                        isLoading = isClassicsLoading,
+                        onClassicClick = onClassicClick,
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ClassicCatalogPage(
+    classicsList: List<ClassicBookInfo>,
+    isLoading: Boolean,
+    onClassicClick: (String) -> Unit,
+) {
+    val classicGridState = rememberLazyGridState()
+
+    Box(
+        modifier = Modifier.fillMaxSize(),
+        contentAlignment = Alignment.Center,
+    ) {
+        when {
+            isLoading && classicsList.isEmpty() -> {
+                CircularProgressIndicator(color = MaterialTheme.colorScheme.primary)
+            }
+            classicsList.isEmpty() -> {
+                Text(
+                    text = "暂无典籍目录",
+                    fontSize = 15.sp,
+                    color = MaterialTheme.colorScheme.outline,
+                )
+            }
+            else -> {
+                LazyVerticalGrid(
+                    columns = GridCells.Fixed(3),
+                    state = classicGridState,
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(horizontal = 12.dp),
+                    contentPadding = PaddingValues(top = 4.dp, bottom = 16.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    items(
+                        items = classicsList,
+                        key = { it.id },
+                    ) { classic ->
+                        ClassicGridCard(
+                            classic = classic,
+                            onClick = {
+                                AppLogger.interaction("CategoryScreen", "ClassicCard", "Click", "SUCCESS", "点击典籍: ${classic.name} (${classic.id})")
+                                onClassicClick(classic.id)
+                            },
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+/**
+ * 典籍目录网格卡片（三列水墨卡片风格，展示书名与四部分类/作者）
+ */
+@Composable
+private fun ClassicGridCard(
+    classic: ClassicBookInfo,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val appTheme = LocalAppTheme.current
+    val isDark = appTheme.themeId.isDark
+    val itemCardBg = appTheme.customTokens.resolvedCardBackground(isDark)
+    val itemBorder = appTheme.customTokens.resolvedCardBorder(isDark)
+
+    Surface(
+        modifier = modifier
+            .fillMaxWidth()
+            .height(62.dp),
+        onClick = onClick,
+        shape = RoundedCornerShape(com.shi.yun.ui.theme.ThemeVisualSpecs.CORNER_RADIUS_ANTHOLOGY_CARD),
+        color = itemCardBg,
+        border = BorderStroke(com.shi.yun.ui.theme.ThemeVisualSpecs.BORDER_WIDTH_CARD, itemBorder),
+        tonalElevation = com.shi.yun.ui.theme.ThemeVisualSpecs.ELEVATION_ZERO,
+        shadowElevation = com.shi.yun.ui.theme.ThemeVisualSpecs.ELEVATION_ZERO,
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(horizontal = 6.dp, vertical = 4.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.Center,
+        ) {
+            Text(
+                text = classic.name,
+                fontSize = if (classic.name.length > 5) 12.sp else 13.sp,
+                lineHeight = if (classic.name.length > 5) 14.5.sp else 16.sp,
+                fontWeight = FontWeight.Bold,
+                color = MaterialTheme.colorScheme.onSurface,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+                textAlign = TextAlign.Center,
+            )
+            Spacer(modifier = Modifier.height(1.5.dp))
+            val subText = listOfNotNull(
+                classic.sikuCategory?.takeIf { it.isNotBlank() },
+                classic.authorName?.takeIf { it.isNotBlank() },
+            ).joinToString(" · ").ifBlank { "典籍" }
+            Text(
+                text = subText,
+                fontSize = 10.5.sp,
+                lineHeight = 12.sp,
+                color = MaterialTheme.colorScheme.outline,
+                textAlign = TextAlign.Center,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+    }
+}
+
+@Composable
+private fun AuthorPage(
+    eraOptions: List<EraOption>,
+    selectedEraId: String,
+    onEraChange: (String) -> Unit,
+    uiState: AuthorCategoryUiState,
+    listState: LazyListState,
+    classicNames: Set<String>,
+    onRetry: () -> Unit,
+    onAuthorClick: (String) -> Unit,
+) {
+    Column(modifier = Modifier.fillMaxSize()) {
+        EraFilterGrid(
+            eraOptions = eraOptions,
+            selectedEraId = selectedEraId,
+            onEraChange = onEraChange,
+            logWidgetName = "AuthorEraChip",
+        )
+
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .weight(1f),
+            contentAlignment = Alignment.Center,
+        ) {
+            when (uiState) {
+                is AuthorCategoryUiState.Loading -> {
+                    CircularProgressIndicator(color = MaterialTheme.colorScheme.primary)
+                }
+                is AuthorCategoryUiState.Empty -> {
+                    Text(
+                        text = "暂无符合条件的作者",
+                        fontSize = 15.sp,
+                        color = MaterialTheme.colorScheme.outline,
+                    )
+                }
+                is AuthorCategoryUiState.Error -> {
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                        modifier = Modifier.padding(24.dp),
+                    ) {
+                        Text(
+                            text = uiState.message,
+                            fontSize = 14.sp,
+                            color = MaterialTheme.colorScheme.error,
+                        )
+                        Button(onClick = onRetry) { Text(text = "重试") }
+                    }
+                }
+                is AuthorCategoryUiState.Success -> {
+                    LazyColumn(
+                        state = listState,
+                        modifier = Modifier.fillMaxSize(),
+                    ) {
+                        items(
+                            items = uiState.authors,
+                            key = { it.id },
+                        ) { author ->
+                            val isPseudoAuthor = isPseudoClassicAuthorName(author.name, classicNames)
+                            AuthorCategoryCard(
+                                author = author,
+                                clickable = !isPseudoAuthor,
+                                onClick = {
+                                    AppLogger.interaction(
+                                        "CategoryScreen",
+                                        "AuthorListCard",
+                                        "Click",
+                                        "SUCCESS",
+                                        "点击作者卡片跳转详情: ${author.name} (${author.id})",
+                                    )
+                                    onAuthorClick(author.id)
+                                },
+                            )
+                        }
+                        item { Spacer(modifier = Modifier.height(16.dp)) }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun AuthorCategoryCard(
+    author: AuthorProfile,
+    clickable: Boolean = true,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val appTheme = LocalAppTheme.current
+    val isDark = appTheme.themeId.isDark
+    val itemCardBg = appTheme.customTokens.resolvedCardBackground(isDark)
+    val itemBorder = appTheme.customTokens.resolvedCardBorder(isDark)
+
+    val countLabel = "收录作品：${author.workCount} 篇"
+    val briefIntro = remember(author.intro, author.biography) {
+        val raw = author.intro?.trim()?.takeIf { it.isNotEmpty() }
+            ?: author.biography?.trim()?.takeIf { it.isNotEmpty() }
+        raw?.replace("\r\n", " ")
+            ?.replace("\n", " ")
+            ?.removeSuffix("▲")
+            ?.trim()
+            ?.takeIf { it.isNotEmpty() }
+    }
+
+    Column(
+        modifier = modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 6.dp)
+            .clip(RoundedCornerShape(com.shi.yun.ui.theme.ThemeVisualSpecs.CORNER_RADIUS_LIST_CARD))
+            .background(itemCardBg)
+            .border(
+                com.shi.yun.ui.theme.ThemeVisualSpecs.BORDER_WIDTH_CARD,
+                itemBorder,
+                RoundedCornerShape(com.shi.yun.ui.theme.ThemeVisualSpecs.CORNER_RADIUS_LIST_CARD),
+            )
+            .then(if (clickable) Modifier.clickable(onClick = onClick) else Modifier)
+            .padding(horizontal = 18.dp, vertical = 14.dp),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = author.name,
+                fontSize = 17.sp,
+                fontWeight = FontWeight.Bold,
+                color = MaterialTheme.colorScheme.onSurface,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f, fill = false),
+            )
+            if (author.dynastyName.isNotBlank()) {
+                Text(
+                    text = author.dynastyName,
+                    fontSize = 13.sp,
+                    color = MaterialTheme.colorScheme.outline,
+                    modifier = Modifier.padding(start = 12.dp),
+                )
+            }
+        }
+
+        Spacer(modifier = Modifier.height(4.dp))
+        Text(
+            text = countLabel,
+            fontSize = 12.5.sp,
+            color = MaterialTheme.colorScheme.primary.copy(alpha = 0.85f),
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+
+        if (!briefIntro.isNullOrEmpty()) {
+            Spacer(modifier = Modifier.height(4.dp))
+            Text(
+                text = briefIntro,
+                fontSize = 13.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+                lineHeight = 18.5.sp,
+            )
+        }
+    }
+}
+
+private fun isPseudoClassicAuthorName(authorName: String, classicNames: Set<String>): Boolean {
+    if (classicNames.isEmpty()) return false
+    val normalized = authorName.trim().removePrefix("《").removeSuffix("》").trim()
+    if (normalized.isEmpty()) return false
+    return classicNames.any { it.trim().removePrefix("《").removeSuffix("》").trim() == normalized }
+}
+
+@Composable
 private fun AnthologyPage(
     anthologiesList: List<Anthology>,
     selectedAnthologyId: String,
     onAnthologyChange: (String) -> Unit,
     uiState: CategoryUiState,
-    listState: LazyListState,
     onRetry: () -> Unit,
     onWorkClick: (Work, List<Work>?, Rect?) -> Unit,
 ) {
@@ -841,14 +1484,14 @@ private fun AnthologyPage(
     }
 
     if (selectedAnthologyId.isBlank()) {
-        // ========== 一级：387 部经典文集三列平铺网格目录 ==========
+        // ========== 一级：经典选集三列平铺网格目录 ==========
         LazyVerticalGrid(
             columns = GridCells.Fixed(3),
             state = catalogGridState,
             modifier = Modifier
                 .fillMaxSize()
                 .padding(horizontal = 12.dp),
-            contentPadding = PaddingValues(top = 10.dp, bottom = 16.dp),
+            contentPadding = PaddingValues(top = 4.dp, bottom = 16.dp),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
@@ -859,18 +1502,18 @@ private fun AnthologyPage(
                 AnthologyGridCard(
                     anthology = anthology,
                     onClick = {
-                        AppLogger.interaction("CategoryScreen", "AnthologyCard", "Click", "SUCCESS", "打开文集: ${anthology.name} (${anthology.id})")
+                        AppLogger.interaction("CategoryScreen", "AnthologyCard", "Click", "SUCCESS", "打开选集: ${anthology.name} (${anthology.id})")
                         onAnthologyChange(anthology.id)
                     },
                 )
             }
         }
     } else {
-        // ========== 二级：具体文集详情与作品条目列表 ==========
+        // ========== 二级：具体选集详情与作品条目列表 ==========
         val currentAnthologyListState = anthologyDetailStates.getOrPut(selectedAnthologyId) { LazyListState() }
 
         Column(modifier = Modifier.fillMaxSize()) {
-            // 返回全部文集导航条
+            // 返回全部选集导航条
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -879,7 +1522,7 @@ private fun AnthologyPage(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text(
-                    text = "← 全部文集",
+                    text = "← 全部选集",
                     fontSize = 14.sp,
                     fontWeight = FontWeight.Medium,
                     color = MaterialTheme.colorScheme.primary,
@@ -1107,95 +1750,6 @@ private fun CategoryTabChip(
             )
         }
     }
-}
-
-/**
- * 严格按照古典体裁结构与元数据判定二级体裁
- */
-private fun matchSubGenre(work: Work, genre: String, subGenre: String): Boolean {
-    if (subGenre == "全部" || subGenre.isBlank()) return true
-    val title = work.title
-    val excerpt = work.excerpt
-    return when (genre) {
-        "poem" -> {
-            when (subGenre) {
-                "乐府" -> title.contains("乐府") || title.endsWith("歌") || title.endsWith("行") || title.endsWith("吟") || title.endsWith("引") || title.contains("歌·") || title.contains("行·")
-                "五言绝句" -> {
-                    val m = getPoemLineMeter(excerpt)
-                    title.contains("五绝") || (title.contains("绝句") && (m == 5 || m == 0)) || ((title.endsWith("绝") || title.contains("绝·") || title.matches(Regex(".*[二三四五六七八九十]绝.*"))) && m == 5)
-                }
-                "七言绝句" -> {
-                    val m = getPoemLineMeter(excerpt)
-                    title.contains("七绝") || (title.contains("绝句") && (m == 7 || m == 0)) || ((title.endsWith("绝") || title.contains("绝·") || title.matches(Regex(".*[二三四五六七八九十]绝.*"))) && m == 7)
-                }
-                "五言律诗" -> {
-                    val m = getPoemLineMeter(excerpt)
-                    title.contains("五律") || (title.contains("律诗") && (m == 5 || m == 0)) || ((title.endsWith("律") || title.contains("律·") || title.matches(Regex(".*[二三四五六七八九十]律.*"))) && m == 5)
-                }
-                "七言律诗" -> {
-                    val m = getPoemLineMeter(excerpt)
-                    title.contains("七律") || (title.contains("律诗") && (m == 7 || m == 0)) || ((title.endsWith("律") || title.contains("律·") || title.matches(Regex(".*[二三四五六七八九十]律.*"))) && m == 7)
-                }
-                "五言古诗" -> (title.contains("五言") || title.contains("古诗") || title.contains("古风")) && (getPoemLineMeter(excerpt) == 5 || getPoemLineMeter(excerpt) == 0)
-                "七言古诗" -> (title.contains("七言") || title.contains("古诗") || title.contains("古风")) && (getPoemLineMeter(excerpt) == 7 || getPoemLineMeter(excerpt) == 0)
-                "其他" -> {
-                    val known = listOf("乐府", "五言绝句", "七言绝句", "五言律诗", "七言律诗", "五言古诗", "七言古诗")
-                    known.none { matchSubGenre(work, genre, it) }
-                }
-                else -> title.contains(subGenre)
-            }
-        }
-        "ci" -> {
-            when (subGenre) {
-                "水调歌头" -> title.contains("水调歌头")
-                "念奴娇" -> title.contains("念奴娇")
-                "浣溪沙" -> title.contains("浣溪沙")
-                "鹧鸪天" -> title.contains("鹧鸪天")
-                "临江仙" -> title.contains("临江仙")
-                "虞美人" -> title.contains("虞美人")
-                "蝶恋花" -> title.contains("蝶恋花")
-                "其他词牌" -> {
-                    val majorCipais = listOf("水调歌头", "念奴娇", "浣溪沙", "鹧鸪天", "临江仙", "虞美人", "蝶恋花")
-                    majorCipais.none { title.contains(it) }
-                }
-                else -> title.contains(subGenre)
-            }
-        }
-        "qu" -> {
-            when (subGenre) {
-                "小令" -> title.contains("小令") || (!title.contains("套数") && (title.contains("天净沙") || title.contains("喜春来") || title.contains("清江引") || title.contains("山坡羊") || title.contains("折桂令") || title.contains("醉高歌") || title.contains("红绣鞋")))
-                "套数" -> title.contains("套数") || title.contains("一枝花") || title.contains("煞")
-                "散曲" -> title.contains("散曲") || !title.contains("套数")
-                "其他" -> true
-                else -> title.contains(subGenre)
-            }
-        }
-        "wen" -> {
-            when (subGenre) {
-                "赋" -> title.endsWith("赋") || title.contains("赋·") || title.contains("赋（") || title.contains("赋 ") || title.contains("赋二首")
-                "序" -> title.endsWith("序") || title.contains("序·") || title.contains("序（") || title.contains("序 ") || title.contains("序二首")
-                "记" -> title.endsWith("记") || title.contains("记·") || title.contains("记（") || title.contains("记 ")
-                "论" -> title.endsWith("论") || title.contains("论·") || title.contains("论（") || title.contains("论 ")
-                "书信" -> title.endsWith("书") || title.contains("书·") || title.contains("书（") || title.endsWith("启") || title.endsWith("信") || title.endsWith("函")
-                "表奏" -> title.endsWith("表") || title.contains("表·") || title.contains("表（") || title.endsWith("疏") || title.endsWith("策")
-                "其他古文" -> {
-                    val proseTypes = listOf("赋", "序", "记", "论", "书", "表", "疏", "策", "启", "信", "函")
-                    proseTypes.none { type ->
-                        title.endsWith(type) || title.contains("$type·") || title.contains("$type（") || title.contains("$type ")
-                    }
-                }
-                else -> title.contains(subGenre)
-            }
-        }
-        else -> true
-    }
-}
-
-private fun getPoemLineMeter(excerpt: String): Int {
-    if (excerpt.isBlank()) return 0
-    val firstClause = excerpt.split(Regex("[，。？！；\\s]+")).firstOrNull { it.isNotBlank() } ?: return 0
-    val chineseChars = firstClause.count { it in '\u4e00'..'\u9fa5' }
-    return if (chineseChars in 5..7) chineseChars else 0
 }
 
 /**

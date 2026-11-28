@@ -20,7 +20,8 @@ import com.shi.yun.data.repository.LocalThemePreferencesRepository
 import com.shi.yun.data.repository.ReadingPreferencesRepository
 import com.shi.yun.data.repository.ThemePreferencesRepository
 import com.shi.yun.data.local.ShiYunDatabase
-import com.shi.yun.data.local.repository.RoomWorkRepository
+import com.shi.yun.data.local.UserDataDatabase
+import com.shi.yun.data.local.repository.LocalWorkRepository
 import com.shi.yun.data.repository.WorkRepository
 import com.shi.yun.ui.ShiApp
 import com.shi.yun.ui.theme.诗云Theme
@@ -40,12 +41,19 @@ class MainActivity : ComponentActivity() {
     // 采用 Channel.CONFLATED 确保高频连续点击时最新请求必定送达且不发生状态竞态撤销
     private val navigationChannel = Channel<String>(Channel.CONFLATED)
 
+    // 系统选词查字典通道（通过 Android 系统文本工具栏 [查字典] 触发）
+    private val dictionaryQueryChannel = Channel<String>(Channel.CONFLATED)
+
     private val database: ShiYunDatabase by lazy {
         ShiYunDatabase.getInstance(applicationContext)
     }
 
+    private val userDatabase: UserDataDatabase by lazy {
+        UserDataDatabase.getInstance(applicationContext)
+    }
+
     private val workRepository: WorkRepository by lazy {
-        RoomWorkRepository(database)
+        LocalWorkRepository(database, userDatabase)
     }
 
     private val themeRepository: ThemePreferencesRepository by lazy {
@@ -100,6 +108,7 @@ class MainActivity : ComponentActivity() {
                     themeRepository = themeRepository,
                     customFontRepository = customFontRepository,
                     navigationChannel = navigationChannel,
+                    dictionaryQueryChannel = dictionaryQueryChannel,
                 )
             }
         }
@@ -113,6 +122,17 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun handleIntent(intent: Intent?) {
+        // 1. 处理系统文本选择菜单触发的 [查字典] 请求 (ACTION_PROCESS_TEXT)
+        val processText = intent?.getCharSequenceExtra(Intent.EXTRA_PROCESS_TEXT)?.toString()
+        if (!processText.isNullOrBlank()) {
+            AppLogger.i("MainActivity", "捕获系统文本选择工具栏查典请求: $processText")
+            val clean = com.shi.yun.ui.detail.PoemTextSelectionHelper.cleanPunctuation(processText)
+            if (clean.isNotBlank()) {
+                dictionaryQueryChannel.trySend(clean)
+            }
+        }
+
+        // 2. 处理桌面小组件或深度链接跳转作品详情
         var workId = intent?.getStringExtra("work_id")
             ?: intent?.getStringExtra("EXTRA_TARGET_WORK_ID")
             ?: extractWorkIdFromUri(intent?.data)
