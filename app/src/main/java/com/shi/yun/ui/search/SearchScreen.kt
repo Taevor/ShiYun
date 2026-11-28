@@ -53,6 +53,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.shi.yun.common.log.AppLogger
+import com.shi.yun.data.model.AuthorProfile
 import com.shi.yun.data.model.Work
 import com.shi.yun.data.model.formatAuthorDynastyGenre
 import com.shi.yun.data.repository.WorkRepository
@@ -65,7 +66,10 @@ import kotlinx.coroutines.delay
 sealed interface SearchUiState {
     data object Idle : SearchUiState
     data object Searching : SearchUiState
-    data class Success(val results: List<Work>) : SearchUiState
+    data class Success(
+        val authors: List<AuthorProfile>,
+        val results: List<Work>,
+    ) : SearchUiState
     data object Empty : SearchUiState
     data class Error(val message: String) : SearchUiState
 }
@@ -88,11 +92,23 @@ fun SearchScreen(
     onKeywordChange: (String) -> Unit,
     listState: LazyListState,
     onWorkClick: (Work, Rect?) -> Unit,
+    onAuthorClick: (String) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     var uiState by remember { mutableStateOf<SearchUiState>(SearchUiState.Idle) }
+    var classicNames by remember { mutableStateOf<Set<String>>(emptySet()) }
     val focusManager = LocalFocusManager.current
     var lastSearchedKeyword by rememberSaveable { mutableStateOf(keyword) }
+
+    LaunchedEffect(repository) {
+        classicNames = try {
+            repository.getAllClassicNames()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            emptySet()
+        }
+    }
 
     // 搜索执行协程（基于关键词变动触发，内置 300ms 防抖，支持协程安全取消）
     LaunchedEffect(keyword) {
@@ -115,13 +131,17 @@ fun SearchScreen(
         uiState = SearchUiState.Searching
         val searchStart = System.currentTimeMillis()
         try {
+            val matchedAuthors = repository.searchAuthors(trimmed, limit = 3)
             val results = repository.searchWorks(trimmed)
             val duration = System.currentTimeMillis() - searchStart
-            AppLogger.i("SearchScreen", "搜索执行成功: 关键词='$trimmed', 结果数=${results.size}, 耗时=${duration}ms")
-            uiState = if (results.isEmpty()) {
+            AppLogger.i(
+                "SearchScreen",
+                "搜索执行成功: 关键词='$trimmed', 作者命中=${matchedAuthors.size}, 作品数=${results.size}, 耗时=${duration}ms"
+            )
+            uiState = if (matchedAuthors.isEmpty() && results.isEmpty()) {
                 SearchUiState.Empty
             } else {
-                SearchUiState.Success(results)
+                SearchUiState.Success(authors = matchedAuthors, results = results)
             }
 
             // 仅当关键词实质变动且列表已有滚动偏移时安全重置到顶部（避免未挂载时挂起协程）
@@ -310,9 +330,32 @@ fun SearchScreen(
                         state = listState,
                         modifier = Modifier.fillMaxSize(),
                     ) {
+                        if (state.authors.isNotEmpty()) {
+                            items(
+                                items = state.authors,
+                                key = { "author_${it.id}" },
+                            ) { author ->
+                                val isPseudoAuthor = isPseudoClassicAuthor(author.name, classicNames)
+                                SearchAuthorCard(
+                                    author = author,
+                                    clickable = !isPseudoAuthor,
+                                    onClick = {
+                                        AppLogger.interaction(
+                                            "SearchScreen",
+                                            "SearchAuthorCard",
+                                            "Click",
+                                            "SUCCESS",
+                                            "点击作者卡片: ${author.name} (${author.id})"
+                                        )
+                                        onAuthorClick(author.id)
+                                    },
+                                )
+                            }
+                        }
+
                         items(
                             items = state.results,
-                            key = { it.id },
+                            key = { "work_${it.id}" },
                         ) { work ->
                             var itemBounds by remember { mutableStateOf<Rect?>(null) }
                             val snippet = getSearchSnippet(work = work, keyword = keyword)
@@ -336,6 +379,57 @@ fun SearchScreen(
             }
         }
     }
+    }
+}
+
+/**
+ * 搜索结果顶部极简作者卡片（仅展示左侧作者名与右侧朝代，不展示简介文字）
+ */
+@Composable
+private fun SearchAuthorCard(
+    author: AuthorProfile,
+    clickable: Boolean = true,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val appTheme = com.shi.yun.ui.theme.LocalAppTheme.current
+    val isDark = appTheme.themeId.isDark
+    val itemCardBg = appTheme.customTokens.resolvedCardBackground(isDark)
+    val itemBorder = appTheme.customTokens.resolvedCardBorder(isDark)
+
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 5.dp)
+            .clip(RoundedCornerShape(com.shi.yun.ui.theme.ThemeVisualSpecs.CORNER_RADIUS_LIST_CARD))
+            .background(itemCardBg)
+            .border(
+                com.shi.yun.ui.theme.ThemeVisualSpecs.BORDER_WIDTH_CARD,
+                itemBorder,
+                RoundedCornerShape(com.shi.yun.ui.theme.ThemeVisualSpecs.CORNER_RADIUS_LIST_CARD),
+            )
+            .then(if (clickable) Modifier.clickable(onClick = onClick) else Modifier)
+            .padding(horizontal = 18.dp, vertical = 14.dp),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            text = author.name,
+            fontSize = 16.sp,
+            fontWeight = FontWeight.Bold,
+            color = MaterialTheme.colorScheme.onSurface,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f, fill = false),
+        )
+        if (author.dynastyName.isNotBlank()) {
+            Text(
+                text = author.dynastyName,
+                fontSize = 13.sp,
+                color = MaterialTheme.colorScheme.outline,
+                modifier = Modifier.padding(start = 12.dp),
+            )
+        }
     }
 }
 
@@ -428,4 +522,11 @@ private fun getSearchSnippet(work: Work, keyword: String): String {
 
     // 3. 提取失败回退
     return work.excerpt
+}
+
+private fun isPseudoClassicAuthor(authorName: String, classicNames: Set<String>): Boolean {
+    if (classicNames.isEmpty()) return false
+    val normalized = authorName.trim().removePrefix("《").removeSuffix("》").trim()
+    if (normalized.isEmpty()) return false
+    return classicNames.any { it.trim().removePrefix("《").removeSuffix("》").trim() == normalized }
 }

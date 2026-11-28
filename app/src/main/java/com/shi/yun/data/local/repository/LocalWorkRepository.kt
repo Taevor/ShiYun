@@ -3,13 +3,15 @@ package com.shi.yun.data.local.repository
 import com.shi.yun.common.log.AppLogger
 import com.shi.yun.data.local.ShiYunDatabase
 import com.shi.yun.data.local.UserDataDatabase
+import com.shi.yun.data.local.dao.AuthorDao
 import com.shi.yun.data.local.dao.CategoryDao
+import com.shi.yun.data.local.dao.ClassicDao
 import com.shi.yun.data.local.dao.CollectionDao
 import com.shi.yun.data.local.dao.QuoteDao
 import com.shi.yun.data.local.dao.SearchDao
 import com.shi.yun.data.local.dao.UserDao
 import com.shi.yun.data.local.dao.WorkDao
-import com.shi.yun.data.local.entity.EraEntity
+import com.shi.yun.data.local.entity.AuthorEntity
 import com.shi.yun.data.local.entity.GenreEntity
 import com.shi.yun.data.local.entity.UserAnthologyEntity
 import com.shi.yun.data.local.entity.UserAnthologyItemEntity
@@ -22,8 +24,14 @@ import com.shi.yun.data.local.mapper.WorkDetailMapper
 import com.shi.yun.data.local.mapper.WorkListItemMapper
 import com.shi.yun.data.model.Anthology
 import com.shi.yun.data.model.AnthologyWorkItem
+import com.shi.yun.data.model.AuthorProfile
 import com.shi.yun.data.model.AuxiliaryContent
+import com.shi.yun.data.model.CipaiInfo
+import com.shi.yun.data.model.ClassicBookInfo
+import com.shi.yun.data.model.ClassicNodeItem
+import com.shi.yun.data.model.EraInfo
 import com.shi.yun.data.model.Genre
+import com.shi.yun.data.model.GenreInfo
 import com.shi.yun.data.model.Work
 import com.shi.yun.data.model.WorkListItem
 import com.shi.yun.data.model.toWork
@@ -41,20 +49,22 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 /**
- * 诗云 v0.4.0 双库协同数据仓库实现 ([RoomWorkRepository])
+ * 诗云本地双库协同数据仓库实现 ([LocalWorkRepository])
  *
  * 面向统一 [WorkRepository] 接口，协同操作：
  * - [ShiYunDatabase]：只读内容库 (`shiyun.db`)
  * - [UserDataDatabase]：独立用户资产库 (`user_data.db`)
  */
-class RoomWorkRepository(
+class LocalWorkRepository(
     contentDb: ShiYunDatabase,
     userDb: UserDataDatabase,
     private val dispatcher: CoroutineDispatcher = Dispatchers.IO
 ) : WorkRepository {
 
     private val workDao: WorkDao = contentDb.workDao()
+    private val authorDao: AuthorDao = contentDb.authorDao()
     private val categoryDao: CategoryDao = contentDb.categoryDao()
+    private val classicDao: ClassicDao = contentDb.classicDao()
     private val searchDao: SearchDao = contentDb.searchDao()
     private val quoteDao: QuoteDao = contentDb.quoteDao()
     private val collectionDao: CollectionDao = contentDb.collectionDao()
@@ -68,6 +78,12 @@ class RoomWorkRepository(
     private var cachedDynastyNames: Map<String, String>? = null
 
     @Volatile
+    private var cachedDynastyEraIds: Map<String, String>? = null
+
+    @Volatile
+    private var cachedEraNames: Map<String, String>? = null
+
+    @Volatile
     private var cachedAuthorNames: Map<String, String>? = null
 
     @Volatile
@@ -79,13 +95,19 @@ class RoomWorkRepository(
     @Volatile
     private var cachedAnthologies: List<Anthology>? = null
 
+    @Volatile
+    private var cachedClassicNames: Set<String>? = null
+
+    @Volatile
+    private var cachedClassics: List<ClassicBookInfo>? = null
+
     init {
         repositoryScope.launch {
             try {
                 val favorites = userDao.getAllFavorites()
                 _favoriteIdsFlow.value = favorites.map { it.workId }.toSet()
             } catch (e: Exception) {
-                AppLogger.w("RoomWorkRepository", "收藏流初始化异常: ${e.message}")
+                AppLogger.w("LocalWorkRepository", "收藏流初始化异常: ${e.message}")
             }
         }
     }
@@ -137,7 +159,7 @@ class RoomWorkRepository(
         }
         cachedWorkList = list
         val duration = System.currentTimeMillis() - startMs
-        AppLogger.i("RoomWorkRepository", "v0.4.0 作品列表装载完成: 总数=${list.size}首, 耗时=${duration}ms")
+        AppLogger.i("LocalWorkRepository", "v0.4.0 作品列表装载完成: 总数=${list.size}首, 耗时=${duration}ms")
         list
     }
 
@@ -180,7 +202,7 @@ class RoomWorkRepository(
                         if (work != null && work.genre == Genre.POEM && PoemCoupletExtractor.extractCouplet(work) != null) {
                             collected[work.id] = work
                             val duration = System.currentTimeMillis() - startMs
-                            AppLogger.i("RoomWorkRepository", "首页名句推荐装载成功(单条): 耗时=${duration}ms")
+                            AppLogger.i("LocalWorkRepository", "首页名句推荐装载成功(单条): 耗时=${duration}ms")
                             return@withContext collected.values.toList()
                         }
                     }
@@ -217,11 +239,11 @@ class RoomWorkRepository(
             }
 
             val duration = System.currentTimeMillis() - startMs
-            AppLogger.i("RoomWorkRepository", "首页推荐集装载成功: count=${collected.size}, 耗时=${duration}ms")
+            AppLogger.i("LocalWorkRepository", "首页推荐集装载成功: count=${collected.size}, 耗时=${duration}ms")
             collected.values.take(targetCount)
         } catch (e: Exception) {
             val duration = System.currentTimeMillis() - startMs
-            AppLogger.e("RoomWorkRepository", "首页推荐集装载失败: 耗时=${duration}ms, 原因=${e.message}", e)
+            AppLogger.e("LocalWorkRepository", "首页推荐集装载失败: 耗时=${duration}ms, 原因=${e.message}", e)
             emptyList()
         }
     }
@@ -237,12 +259,15 @@ class RoomWorkRepository(
         }
         val orderedAuthors = workDao.getAuthorsByWorkId(id)
         val dynastyMap = getDynastyNameMap()
+        val dynastyEraMap = getDynastyEraIdMap()
         val dynastyName = detail.work.dynastyId?.let { dynastyMap[it] } ?: ""
+        val eraId = detail.work.dynastyId?.let { dynastyEraMap[it] }
         return WorkDetailMapper.toDomain(
             detail = detail,
             dynastyName = dynastyName,
             orderedAuthors = orderedAuthors,
-            excerptOverride = excerptOverride
+            excerptOverride = excerptOverride,
+            eraId = eraId
         )
     }
 
@@ -345,22 +370,22 @@ class RoomWorkRepository(
     /**
      * v0.4.0 获取 12 历史时代（按 sort_order 升序）
      */
-    suspend fun getEras(): List<EraEntity> = withContext(dispatcher) {
-        categoryDao.getEras()
+    override suspend fun getEras(): List<EraInfo> = withContext(dispatcher) {
+        categoryDao.getEras().map { EraInfo(id = it.id, name = it.name) }
     }
 
     /**
      * v0.4.0 按层级获取体裁列表（level=1 返回诗/词/曲/赋/文 5 类）
      */
-    suspend fun getGenres(level: Int = 1): List<GenreEntity> = withContext(dispatcher) {
-        categoryDao.getGenres(level)
+    override suspend fun getGenres(level: Int): List<GenreInfo> = withContext(dispatcher) {
+        categoryDao.getGenres(level).map { GenreInfo(id = it.id, name = it.name) }
     }
 
     /**
      * v0.4.0 按父级 ID 获取二级体裁列表
      */
-    suspend fun getGenres(parentId: String): List<GenreEntity> = withContext(dispatcher) {
-        categoryDao.getGenres(parentId)
+    override suspend fun getGenres(parentId: String): List<GenreInfo> = withContext(dispatcher) {
+        categoryDao.getGenres(parentId).map { GenreInfo(id = it.id, name = it.name) }
     }
 
     /**
@@ -403,6 +428,218 @@ class RoomWorkRepository(
         mapWorksToListItems(page, forcedGenre = Genre.QU)
     }
 
+    override suspend fun getAuthorById(authorId: String): AuthorProfile? = withContext(dispatcher) {
+        val entity = authorDao.getAuthorById(authorId) ?: return@withContext null
+        mapAuthorToProfile(entity)
+    }
+
+    override suspend fun getWorksByAuthorId(authorId: String): List<Work> = withContext(dispatcher) {
+        val entities = authorDao.getWorksByAuthorId(authorId)
+        if (entities.isEmpty()) return@withContext emptyList()
+        val contentById = entities.associate { it.id to it.content }
+        mapWorksToListItems(entities).map { item ->
+            item.toWork().copy(content = contentById[item.id].orEmpty())
+        }
+    }
+
+    override suspend fun searchAuthors(query: String, limit: Int): List<AuthorProfile> = withContext(dispatcher) {
+        val trimmed = query.trim()
+        if (trimmed.isEmpty()) return@withContext emptyList()
+        authorDao.searchAuthors(trimmed, limit.coerceAtLeast(1)).map { mapAuthorToProfile(it) }
+    }
+
+    override suspend fun getWorksByCipai(cipaiId: String): List<Work> = withContext(dispatcher) {
+        val trimmed = cipaiId.trim()
+        if (trimmed.isEmpty()) return@withContext emptyList()
+        val resolvedId = categoryDao.getCipaiById(trimmed)?.id
+            ?: categoryDao.getCipaiByName(trimmed)?.id
+            ?: trimmed
+        val entities = categoryDao.getWorksByCipai(resolvedId)
+        if (entities.isEmpty()) return@withContext emptyList()
+        val contentById = entities.associate { it.id to it.content }
+        mapWorksToListItems(entities, forcedGenre = Genre.CI).map { item ->
+            item.toWork().copy(content = contentById[item.id].orEmpty())
+        }
+    }
+
+    override suspend fun getWorksByDynastyId(dynastyId: String): List<Work> = withContext(dispatcher) {
+        val entities = categoryDao.getWorksByDynastyId(dynastyId)
+        if (entities.isEmpty()) return@withContext emptyList()
+        val contentById = entities.associate { it.id to it.content }
+        mapWorksToListItems(entities).map { item ->
+            item.toWork().copy(content = contentById[item.id].orEmpty())
+        }
+    }
+
+    override suspend fun getWorksByEraId(eraId: String): List<Work> = withContext(dispatcher) {
+        val entities = categoryDao.getWorksByEraId(eraId)
+        if (entities.isEmpty()) return@withContext emptyList()
+        val contentById = entities.associate { it.id to it.content }
+        mapWorksToListItems(entities).map { item ->
+            item.toWork().copy(content = contentById[item.id].orEmpty())
+        }
+    }
+
+    override suspend fun getAllCipais(): List<CipaiInfo> = withContext(dispatcher) {
+        categoryDao.getAllCipais().map { CipaiInfo(id = it.id, name = it.name) }
+    }
+
+    override suspend fun getClassicNameByWorkId(workId: String): String? = withContext(dispatcher) {
+        classicDao.getClassicNameByWorkId(workId)?.trim()?.takeIf { it.isNotEmpty() }
+    }
+
+    override suspend fun getClassicIdByWorkId(workId: String): String? = withContext(dispatcher) {
+        val trimmed = workId.trim()
+        if (trimmed.isEmpty()) return@withContext null
+        classicDao.getClassicIdByWorkId(trimmed)?.trim()?.takeIf { it.isNotEmpty() }
+    }
+
+    override suspend fun getAllClassicNames(): Set<String> = withContext(dispatcher) {
+        cachedClassicNames?.let { return@withContext it }
+        val names = classicDao.getAllClassicNames()
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .toSet()
+        if (names.isNotEmpty()) {
+            cachedClassicNames = names
+        }
+        names
+    }
+
+    override suspend fun getAllClassics(): List<ClassicBookInfo> = withContext(dispatcher) {
+        cachedClassics?.let { return@withContext it }
+        val list = classicDao.getAllClassics().map { entity ->
+            ClassicBookInfo(
+                id = entity.id,
+                name = entity.name.trim(),
+                sikuCategory = entity.sikuCategory?.trim()?.takeIf { it.isNotEmpty() },
+                authorName = entity.authorName?.trim()?.takeIf { it.isNotEmpty() },
+                intro = entity.intro?.trim()?.takeIf { it.isNotEmpty() },
+            )
+        }
+        if (list.isNotEmpty()) {
+            cachedClassics = list
+        }
+        list
+    }
+
+    override suspend fun getClassicById(classicId: String): ClassicBookInfo? = withContext(dispatcher) {
+        val trimmed = classicId.trim()
+        if (trimmed.isEmpty()) return@withContext null
+        val entity = classicDao.getClassicById(trimmed) ?: return@withContext null
+        ClassicBookInfo(
+            id = entity.id,
+            name = entity.name.trim(),
+            sikuCategory = entity.sikuCategory?.trim()?.takeIf { it.isNotEmpty() },
+            authorName = entity.authorName?.trim()?.takeIf { it.isNotEmpty() },
+            intro = entity.intro?.trim()?.takeIf { it.isNotEmpty() },
+        )
+    }
+
+    override suspend fun getWorkIdByClassicNodeId(nodeId: String): String? = withContext(dispatcher) {
+        val trimmed = nodeId.trim()
+        if (trimmed.isEmpty()) return@withContext null
+        classicDao.getWorkIdByNodeId(trimmed)?.trim()?.takeIf { it.isNotEmpty() }
+    }
+
+    override suspend fun getClassicNodes(classicId: String): List<ClassicNodeItem> = withContext(dispatcher) {
+        val trimmed = classicId.trim()
+        if (trimmed.isEmpty()) return@withContext emptyList()
+
+        val nodeEntities = classicDao.getNodesByClassicId(trimmed)
+        if (nodeEntities.isEmpty()) return@withContext emptyList()
+
+        // 建立 node_id -> work_id 映射（保持每节点首个关联作品）
+        val nodeWorkMap = HashMap<String, String>(nodeEntities.size)
+        classicDao.getNodeWorksByClassicId(trimmed).forEach { row ->
+            if (!nodeWorkMap.containsKey(row.nodeId) && row.workId.isNotBlank()) {
+                nodeWorkMap[row.nodeId] = row.workId
+            }
+        }
+
+        // 查询全书关联作品是否包含注释/译文
+        val hasAnnotationWorkIds = HashSet<String>()
+        val hasTranslationWorkIds = HashSet<String>()
+        classicDao.getClassicWorkAuxTypes(trimmed).forEach { row ->
+            when (row.componentType.uppercase()) {
+                "ANNOTATION" -> hasAnnotationWorkIds.add(row.workId)
+                "TRANSLATION" -> hasTranslationWorkIds.add(row.workId)
+            }
+        }
+
+        // 构建节点 ID 集合及 parentId -> children 索引（保持 sortOrder 升序）
+        val nodeIds = nodeEntities.map { it.id }.toHashSet()
+        val childrenByParent = HashMap<String?, MutableList<com.shi.yun.data.local.entity.ClassicNodeEntity>>()
+        for (entity in nodeEntities) {
+            val normalizedParent = entity.parentId?.takeIf { it.isNotBlank() && nodeIds.contains(it) }
+            childrenByParent.getOrPut(normalizedParent) { mutableListOf() }.add(entity)
+        }
+
+        val visited = HashSet<String>(nodeEntities.size)
+        fun buildNodeItem(entity: com.shi.yun.data.local.entity.ClassicNodeEntity): ClassicNodeItem {
+            if (!visited.add(entity.id)) {
+                return ClassicNodeItem(
+                    id = entity.id,
+                    parentId = entity.parentId,
+                    nodeType = entity.nodeType,
+                    title = entity.nodeTitle.trim(),
+                    sortOrder = entity.sortOrder,
+                )
+            }
+            val workId = nodeWorkMap[entity.id]
+            val childEntities = childrenByParent[entity.id].orEmpty()
+                .sortedWith(compareBy({ it.sortOrder }, { it.id }))
+            val children = childEntities.map { buildNodeItem(it) }
+            return ClassicNodeItem(
+                id = entity.id,
+                parentId = entity.parentId,
+                nodeType = entity.nodeType,
+                title = entity.nodeTitle.trim(),
+                sortOrder = entity.sortOrder,
+                workId = workId,
+                hasAnnotation = workId != null && hasAnnotationWorkIds.contains(workId),
+                hasTranslation = workId != null && hasTranslationWorkIds.contains(workId),
+                children = children,
+            )
+        }
+
+        childrenByParent[null].orEmpty()
+            .sortedWith(compareBy({ it.sortOrder }, { it.id }))
+            .map { buildNodeItem(it) }
+    }
+
+    override suspend fun getAuthorsWithWorkCount(eraId: String?): List<AuthorProfile> = withContext(dispatcher) {
+        val targetEra = eraId?.trim()?.takeUnless { it.isEmpty() || it == "ALL" || it == "全部" }
+        val dynastyMap = getDynastyNameMap()
+        val eraMap = cachedEraNames ?: categoryDao.getEras().associate { it.id to it.name.trim() }.also {
+            cachedEraNames = it
+        }
+        authorDao.getAuthorsWithWorkCount(targetEra).map { row ->
+            val entity = row.author
+            val resolvedDynastyName = entity.dynastyId?.let { dynastyMap[it] }
+                ?: entity.eraId?.let { eraMap[it] }
+                ?: ""
+            AuthorProfile(
+                id = entity.id,
+                name = entity.name,
+                dynastyName = resolvedDynastyName,
+                eraId = entity.eraId,
+                dynastyId = entity.dynastyId,
+                birthYear = entity.birthYear,
+                deathYear = entity.deathYear,
+                zi = entity.zi,
+                hao = entity.hao,
+                birthplace = entity.birthplace,
+                intro = entity.intro,
+                biography = entity.biography,
+                workCount = row.workCount,
+            )
+        }
+    }
+
+    override suspend fun getAllAuthors(eraId: String?): List<AuthorProfile> =
+        getAuthorsWithWorkCount(eraId)
+
     override suspend fun searchWorks(keyword: String): List<Work> = withContext(dispatcher) {
         val trimmed = keyword.trim()
         if (trimmed.isEmpty()) return@withContext emptyList()
@@ -432,10 +669,10 @@ class RoomWorkRepository(
                 listItem.toWork().copy(content = row.content)
             }
             val duration = System.currentTimeMillis() - startMs
-            AppLogger.i("RoomWorkRepository", "LIKE 搜索完成: 关键词='$trimmed', 命中=${list.size}首, 耗时=${duration}ms")
+            AppLogger.i("LocalWorkRepository", "LIKE 搜索完成: 关键词='$trimmed', 命中=${list.size}首, 耗时=${duration}ms")
             list
         } catch (e: Exception) {
-            AppLogger.w("RoomWorkRepository", "LIKE 搜索失败，回退内存过滤: ${e.message}")
+            AppLogger.w("LocalWorkRepository", "LIKE 搜索失败，回退内存过滤: ${e.message}")
             getWorkList()
                 .filter {
                     it.title.contains(trimmed, ignoreCase = true) ||
@@ -456,7 +693,7 @@ class RoomWorkRepository(
     override suspend fun toggleFavorite(id: String): Boolean = withContext(dispatcher) {
         val work = workDao.getWorkById(id)
         if (work == null || work.status.equals("DEPRECATED", ignoreCase = true)) {
-            AppLogger.w("RoomWorkRepository", "收藏操作忽略: 目标作品不存在或已废弃: $id")
+            AppLogger.w("LocalWorkRepository", "收藏操作忽略: 目标作品不存在或已废弃: $id")
             return@withContext false
         }
 
@@ -563,13 +800,57 @@ class RoomWorkRepository(
 
     private suspend fun getDynastyNameMap(): Map<String, String> {
         cachedDynastyNames?.let { return it }
+        ensureDynastyCacheLoaded()
+        return cachedDynastyNames ?: emptyMap()
+    }
+
+    private suspend fun getDynastyEraIdMap(): Map<String, String> {
+        cachedDynastyEraIds?.let { return it }
+        ensureDynastyCacheLoaded()
+        return cachedDynastyEraIds ?: emptyMap()
+    }
+
+    private suspend fun ensureDynastyCacheLoaded() {
         val eraMap = categoryDao.getEras().associate { it.id to it.name.trim() }
-        val map = categoryDao.getAllDynasties().associate { dynasty ->
+        val dynasties = categoryDao.getAllDynasties()
+        val nameMap = HashMap<String, String>(dynasties.size)
+        val eraIdMap = HashMap<String, String>(dynasties.size)
+        for (dynasty in dynasties) {
             val eraName = eraMap[dynasty.eraId]?.takeIf { it.isNotEmpty() }
-            dynasty.id to (eraName ?: dynasty.name.trim())
+            nameMap[dynasty.id] = eraName ?: dynasty.name.trim()
+            eraIdMap[dynasty.id] = dynasty.eraId
         }
-        cachedDynastyNames = map
-        return map
+        cachedEraNames = eraMap
+        cachedDynastyNames = nameMap
+        cachedDynastyEraIds = eraIdMap
+    }
+
+    private suspend fun mapAuthorToProfile(
+        entity: AuthorEntity,
+        workCount: Int = 0,
+    ): AuthorProfile {
+        val dynastyMap = getDynastyNameMap()
+        val eraMap = cachedEraNames ?: categoryDao.getEras().associate { it.id to it.name.trim() }.also {
+            cachedEraNames = it
+        }
+        val resolvedDynastyName = entity.dynastyId?.let { dynastyMap[it] }
+            ?: entity.eraId?.let { eraMap[it] }
+            ?: ""
+        return AuthorProfile(
+            id = entity.id,
+            name = entity.name,
+            dynastyName = resolvedDynastyName,
+            eraId = entity.eraId,
+            dynastyId = entity.dynastyId,
+            birthYear = entity.birthYear,
+            deathYear = entity.deathYear,
+            zi = entity.zi,
+            hao = entity.hao,
+            birthplace = entity.birthplace,
+            intro = entity.intro,
+            biography = entity.biography,
+            workCount = workCount,
+        )
     }
 
     private suspend fun getWorkAuthorNameMap(): Map<String, String> {

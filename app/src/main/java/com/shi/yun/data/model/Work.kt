@@ -43,6 +43,18 @@ data class Work(
     val sourceId: String = "",
     val licenseNote: String = "",
     val sourceTraces: List<WorkSourceTrace> = emptyList(),
+    val authorRefs: List<WorkAuthorRef> = emptyList(),
+    val dynastyId: String? = null,
+    val eraId: String? = null,
+    val cipaiId: String? = null,
+)
+
+/**
+ * 作品关联作者轻量索引（用于详情页多作者跳转至作者主页）
+ */
+data class WorkAuthorRef(
+    val id: String,
+    val name: String,
 )
 
 /**

@@ -21,7 +21,7 @@ import com.shi.yun.data.repository.ReadingPreferencesRepository
 import com.shi.yun.data.repository.ThemePreferencesRepository
 import com.shi.yun.data.local.ShiYunDatabase
 import com.shi.yun.data.local.UserDataDatabase
-import com.shi.yun.data.local.repository.RoomWorkRepository
+import com.shi.yun.data.local.repository.LocalWorkRepository
 import com.shi.yun.data.repository.WorkRepository
 import com.shi.yun.ui.ShiApp
 import com.shi.yun.ui.theme.诗云Theme
@@ -53,7 +53,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private val workRepository: WorkRepository by lazy {
-        RoomWorkRepository(database, userDatabase)
+        LocalWorkRepository(database, userDatabase)
     }
 
     private val themeRepository: ThemePreferencesRepository by lazy {

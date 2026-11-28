@@ -6,6 +6,7 @@ import androidx.room.Room
 import androidx.room.RoomDatabase
 import androidx.room.migration.Migration
 import androidx.sqlite.db.SupportSQLiteDatabase
+import com.shi.yun.data.local.dao.AuthorDao
 import com.shi.yun.data.local.dao.CategoryDao
 import com.shi.yun.data.local.dao.ClassicDao
 import com.shi.yun.data.local.dao.CollectionDao
@@ -86,6 +87,7 @@ import com.shi.yun.data.local.entity.WorksSearchEntity
 abstract class ShiYunDatabase : RoomDatabase() {
 
     abstract fun workDao(): WorkDao
+    abstract fun authorDao(): AuthorDao
     abstract fun categoryDao(): CategoryDao
     abstract fun searchDao(): SearchDao
     abstract fun quoteDao(): QuoteDao

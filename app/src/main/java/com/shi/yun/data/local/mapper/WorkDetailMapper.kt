@@ -8,6 +8,7 @@ import com.shi.yun.data.local.entity.QupaiEntity
 import com.shi.yun.data.model.Genre
 import com.shi.yun.data.model.LayoutType
 import com.shi.yun.data.model.Work
+import com.shi.yun.data.model.WorkAuthorRef
 
 /**
  * 诗云 v0.4.0 作品详情映射器
@@ -37,21 +38,24 @@ object WorkDetailMapper {
         detail: WorkDetail,
         dynastyName: String = "",
         orderedAuthors: List<WorkAuthorInfo> = emptyList(),
-        excerptOverride: String? = null
+        excerptOverride: String? = null,
+        eraId: String? = null,
     ): Work {
         val work = detail.work
 
-        val authorName = if (orderedAuthors.isNotEmpty()) {
+        val authorRefs = if (orderedAuthors.isNotEmpty()) {
             orderedAuthors.sortedBy { it.sortOrder }
-                .map { it.author.name.trim() }
-                .filter { it.isNotEmpty() }
-                .joinToString("、")
+                .map { WorkAuthorRef(id = it.author.id, name = it.author.name.trim()) }
+                .filter { it.name.isNotEmpty() }
+                .distinctBy { it.id }
         } else {
             detail.authors
-                .map { it.name.trim() }
-                .filter { it.isNotEmpty() }
-                .joinToString("、")
+                .map { WorkAuthorRef(id = it.id, name = it.name.trim()) }
+                .filter { it.name.isNotEmpty() }
+                .distinctBy { it.id }
         }
+
+        val authorName = authorRefs.joinToString("、") { it.name }
 
         val resolvedGenre = resolveGenre(
             genres = detail.genres,
@@ -59,7 +63,8 @@ object WorkDetailMapper {
             qupais = detail.qupais
         )
 
-        val resolvedCipai = detail.cipais.firstOrNull()?.name?.takeIf { it.isNotBlank() }
+        val primaryCipai = detail.cipais.firstOrNull()
+        val resolvedCipai = primaryCipai?.name?.takeIf { it.isNotBlank() }
             ?: detail.qupais.firstOrNull()?.name?.takeIf { it.isNotBlank() }
 
         val resolvedExcerpt = excerptOverride?.trim()?.takeIf { it.isNotEmpty() }
@@ -92,7 +97,11 @@ object WorkDetailMapper {
             source = "",
             sourceId = "",
             licenseNote = "",
-            sourceTraces = emptyList()
+            sourceTraces = emptyList(),
+            authorRefs = authorRefs,
+            dynastyId = work.dynastyId,
+            eraId = eraId,
+            cipaiId = primaryCipai?.id
         )
     }
 

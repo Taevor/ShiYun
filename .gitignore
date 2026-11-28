@@ -61,23 +61,30 @@ Thumbs.db
 ehthumbs.db
 [Dd]esktop.ini
 
-# 数据库文件
+# 数据库与数据文件
 *.db
 *.db-shm
 *.db-wal
 *.db.bak*
+*.jsonl
+*.csv
 app/src/main/assets/database/*.db
 app/src/main/assets/database/*.db-shm
 app/src/main/assets/database/*.db-wal
 app/src/main/assets/database/*.bak*
 
-# 语料与数据目录
+# 本地数据目录
+/ShiYun_ProjectData/
+/DownloadedProjects/
+/ProcessedProjects/
+/ClassicalLiteratureLibrary/
+/Haitang_Import_Preparation/
+ShiYun_ProjectData/
+ShiYun_Standardized_Data/
 DownloadedProjects/
 ProcessedProjects/
 ClassicalLiteratureLibrary/
 Haitang_Import_Preparation/
-ShiYun_ProjectData/
-ShiYun_Standardized_Data/
 
 # 数据库辅助脚本
 check_shiyun.py
@@ -101,7 +108,7 @@ check_source.py
 !/LICENSE
 !/NOTICE.md
 
-# 本地开发记录与更新日志（不纳入 Git 版本控制）
+# 开发记录
 /诗云项目更新记录.md
 /诗云项目_AI完整开发历程.md
 /CHANGELOG.md

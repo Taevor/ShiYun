@@ -52,6 +52,8 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.defaultMinSize
@@ -130,7 +132,7 @@ import com.shi.yun.data.model.Genre
 import com.shi.yun.data.model.LayoutType
 import com.shi.yun.data.model.ReadingPreferences
 import com.shi.yun.data.model.Work
-import com.shi.yun.data.model.formatAuthorDynastyGenre
+import com.shi.yun.data.model.WorkAuthorRef
 import com.shi.yun.data.repository.CustomFontRepository
 import com.shi.yun.ui.animation.LocalContainerContentAlpha
 import com.shi.yun.ui.favorite.FavoriteEmptyQuoteManager
@@ -489,6 +491,12 @@ fun DetailScreen(
     contentStatus: DetailContentStatus = if (work.content.isNotBlank()) DetailContentStatus.SUCCESS else DetailContentStatus.LOADING,
     onRetryLoad: (() -> Unit)? = null,
     dictionaryQueryChannel: Channel<String>? = null,
+    onAuthorClick: ((String) -> Unit)? = null,
+    onDynastyClick: ((eraId: String?, dynastyName: String) -> Unit)? = null,
+    onCipaiClick: ((cipaiId: String?, cipaiName: String) -> Unit)? = null,
+    onClassicClick: (() -> Unit)? = null,
+    classicName: String? = null,
+    classicNames: Set<String> = emptySet(),
     modifier: Modifier = Modifier,
 ) {
     val scrollState = rememberScrollState()
@@ -849,7 +857,16 @@ fun DetailScreen(
                             horizontalAlignment = Alignment.CenterHorizontally,
                         ) {
                             // 1. 标题与作者信息层级
-                            PoemTitleSection(work = currentWork, config = layoutConfig)
+                            PoemTitleSection(
+                                work = currentWork,
+                                config = layoutConfig,
+                                onAuthorClick = onAuthorClick,
+                                onDynastyClick = onDynastyClick,
+                                onCipaiClick = onCipaiClick,
+                                onClassicClick = onClassicClick,
+                                classicName = classicName,
+                                classicNames = classicNames,
+                            )
 
                             // 2. 小序 / 题记区块（若存在且不为空白，且过滤脏数据 "null"）
                             val preface = currentWork.preface?.trim()?.takeIf { it.isNotEmpty() && it != "null" }
@@ -1341,23 +1358,37 @@ private fun DetailBottomBar(
 }
 
 /**
- * 诗词标题与元信息分层排版
+ * 诗词标题与元信息分层排版（支持点击作者进作者页、点击朝代进时代筛选、点击词牌进词牌筛选）
  */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun PoemTitleSection(
     work: Work,
     config: PoemLayoutConfig = PoemLayoutConfig.Default,
+    onAuthorClick: ((String) -> Unit)? = null,
+    onDynastyClick: ((eraId: String?, dynastyName: String) -> Unit)? = null,
+    onCipaiClick: ((cipaiId: String?, cipaiName: String) -> Unit)? = null,
+    onClassicClick: (() -> Unit)? = null,
+    classicName: String? = null,
+    classicNames: Set<String> = emptySet(),
 ) {
-    val (primaryTitle, subtitle) = remember(work) {
-        resolveTitleAndSubtitle(work)
+    val isClassicWork = !classicName.isNullOrBlank()
+    val (primaryTitle, subtitle) = remember(work, isClassicWork) {
+        if (isClassicWork) {
+            Pair(work.title, work.subtitle?.trim()?.takeIf { it.isNotEmpty() && it != "null" })
+        } else {
+            resolveTitleAndSubtitle(work)
+        }
     }
     val activeFont = LocalAppFontFamily.current
+    val rawCipai = if (isClassicWork) null else work.cipai?.trim()?.takeIf { it.isNotEmpty() && it != "null" }
+    val isCipaiClickable = !isClassicWork && onCipaiClick != null && rawCipai != null && (work.cipaiId != null || work.genre == Genre.CI)
 
     Column(
         horizontalAlignment = Alignment.CenterHorizontally,
         modifier = Modifier.fillMaxWidth(),
     ) {
-        // 主标题 / 词牌 (120% 正文字号联动)
+        // 主标题 / 词牌 (120% 正文字号联动，词作可点击词牌跳转分类页)
         Text(
             text = primaryTitle,
             style = MaterialTheme.typography.headlineMedium.copy(
@@ -1367,6 +1398,18 @@ private fun PoemTitleSection(
             ),
             color = MaterialTheme.colorScheme.onSurface,
             textAlign = TextAlign.Center,
+            modifier = if (isCipaiClickable) {
+                Modifier
+                    .clip(RoundedCornerShape(8.dp))
+                    .clickable {
+                        AppLogger.interaction("DetailScreen", "TitleCipai", "Click", "SUCCESS", "点击词牌跳转: $rawCipai (${work.cipaiId})")
+                        onCipaiClick.invoke(work.cipaiId, rawCipai)
+                    }
+                    .semantics { contentDescription = "词牌：$rawCipai" }
+                    .padding(horizontal = 10.dp, vertical = 2.dp)
+            } else {
+                Modifier
+            },
         )
 
         // 词题 / 副标题（避免与主标题重复）
@@ -1387,19 +1430,137 @@ private fun PoemTitleSection(
 
         Spacer(modifier = Modifier.height(10.dp))
 
-        // 作者、朝代与体裁 (80% 正文字号联动)
-        // TODO: 作者主页未实现，v0.4.0 后续迭代补
-        Text(
-            text = work.formatAuthorDynastyGenre(),
-            style = MaterialTheme.typography.bodySmall.copy(
-                fontFamily = activeFont,
-                fontSize = config.authorFontSize,
-                lineHeight = (config.authorFontSize.value * 1.35f).sp,
-            ),
-            color = MaterialTheme.colorScheme.outline,
-            textAlign = TextAlign.Center,
+        // 元信息层级：典籍单篇展示“收录于：{典籍名}”，普通诗词展示“〔朝代〕作者 · 体裁”
+        val metaStyle = MaterialTheme.typography.bodySmall.copy(
+            fontFamily = activeFont,
+            fontSize = config.authorFontSize,
+            lineHeight = (config.authorFontSize.value * 1.35f).sp,
         )
+        if (isClassicWork) {
+            val displayClassicName = classicName.trim()
+            val isClassicClickable = onClassicClick != null
+            Text(
+                text = "收录于：$displayClassicName",
+                style = metaStyle,
+                fontWeight = FontWeight.Medium,
+                color = MaterialTheme.colorScheme.primary,
+                textAlign = TextAlign.Center,
+                modifier = Modifier
+                    .clip(RoundedCornerShape(4.dp))
+                    .then(
+                        if (isClassicClickable) {
+                            Modifier.clickable {
+                                AppLogger.interaction(
+                                    "DetailScreen",
+                                    "HeaderClassicSource",
+                                    "Click",
+                                    "SUCCESS",
+                                    "点击典籍收录跳转: $displayClassicName",
+                                )
+                                onClassicClick.invoke()
+                            }
+                        } else {
+                            Modifier
+                        },
+                    )
+                    .padding(horizontal = 8.dp, vertical = 2.dp),
+            )
+        } else {
+            val dynastyText = work.dynasty.trim()
+            val displayAuthors = remember(work.authorRefs, work.author) {
+                if (work.authorRefs.isNotEmpty()) {
+                    work.authorRefs
+                } else {
+                    val raw = work.author.trim()
+                    if (raw.isNotEmpty()) listOf(WorkAuthorRef(id = "", name = raw)) else emptyList()
+                }
+            }
+            val isDynastyClickable = onDynastyClick != null && dynastyText.isNotEmpty()
+
+            FlowRow(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.Center,
+                verticalArrangement = Arrangement.Center,
+            ) {
+                if (dynastyText.isNotEmpty()) {
+                    Text(
+                        text = "〔",
+                        style = metaStyle,
+                        color = MaterialTheme.colorScheme.outline,
+                    )
+                    Text(
+                        text = dynastyText,
+                        style = metaStyle,
+                        fontWeight = if (isDynastyClickable) FontWeight.Medium else FontWeight.Normal,
+                        color = if (isDynastyClickable) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline,
+                        modifier = if (isDynastyClickable) {
+                            Modifier
+                                .clip(RoundedCornerShape(4.dp))
+                                .clickable {
+                                    AppLogger.interaction("DetailScreen", "HeaderDynasty", "Click", "SUCCESS", "点击朝代跳转: $dynastyText (${work.eraId})")
+                                    onDynastyClick?.invoke(work.eraId, dynastyText)
+                                }
+                                .padding(horizontal = 2.dp, vertical = 2.dp)
+                        } else {
+                            Modifier
+                        },
+                    )
+                    Text(
+                        text = "〕",
+                        style = metaStyle,
+                        color = MaterialTheme.colorScheme.outline,
+                    )
+                }
+
+                displayAuthors.forEachIndexed { index, authorRef ->
+                    if (index > 0) {
+                        Text(
+                            text = "、",
+                            style = metaStyle,
+                            color = MaterialTheme.colorScheme.outline,
+                        )
+                    }
+                    val isPseudoAuthor = isPseudoClassicAuthor(authorRef.name, classicNames)
+                    val isAuthorClickable = onAuthorClick != null &&
+                        authorRef.id.isNotBlank() &&
+                        authorRef.name != "佚名" &&
+                        authorRef.name != "无名氏" &&
+                        !isPseudoAuthor
+                    Text(
+                        text = authorRef.name,
+                        style = metaStyle,
+                        fontWeight = if (isAuthorClickable) FontWeight.Medium else FontWeight.Normal,
+                        color = if (isAuthorClickable) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline,
+                        modifier = if (isAuthorClickable) {
+                            Modifier
+                                .clip(RoundedCornerShape(4.dp))
+                                .clickable {
+                                    AppLogger.interaction("DetailScreen", "HeaderAuthor", "Click", "SUCCESS", "点击作者跳转: ${authorRef.name} (${authorRef.id})")
+                                    onAuthorClick.invoke(authorRef.id)
+                                }
+                                .padding(horizontal = 2.dp, vertical = 2.dp)
+                        } else {
+                            Modifier
+                        },
+                    )
+                }
+
+                val prefix = if (dynastyText.isNotEmpty() || displayAuthors.isNotEmpty()) " · " else ""
+                Text(
+                    text = "$prefix${work.genre.displayName}",
+                    style = metaStyle,
+                    color = MaterialTheme.colorScheme.outline,
+                )
+            }
+        }
     }
+}
+
+private fun isPseudoClassicAuthor(authorName: String, classicNames: Set<String>): Boolean {
+    if (classicNames.isEmpty()) return false
+    val normalized = authorName.trim().removePrefix("《").removeSuffix("》").trim()
+    if (normalized.isEmpty()) return false
+    return classicNames.any { it.trim().removePrefix("《").removeSuffix("》").trim() == normalized }
 }
 
 /**
@@ -2213,7 +2374,7 @@ private fun VerticalPoemReadingLayout(
  * 极简中式返回箭头图标（原生 Canvas 绘制，零外部依赖）
  */
 @Composable
-private fun BackArrowIcon(
+internal fun BackArrowIcon(
     tint: Color,
     modifier: Modifier = Modifier,
 ) {

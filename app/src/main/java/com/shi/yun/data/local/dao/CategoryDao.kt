@@ -39,6 +39,12 @@ interface CategoryDao {
     @Query("SELECT * FROM cipais ORDER BY name ASC")
     suspend fun getAllCipais(): List<CipaiEntity>
 
+    @Query("SELECT * FROM cipais WHERE id = :cipaiId")
+    suspend fun getCipaiById(cipaiId: String): CipaiEntity?
+
+    @Query("SELECT * FROM cipais WHERE name = :name LIMIT 1")
+    suspend fun getCipaiByName(name: String): CipaiEntity?
+
     @Query("SELECT * FROM qupais ORDER BY name ASC")
     suspend fun getAllQupais(): List<QupaiEntity>
 
@@ -57,6 +63,27 @@ interface CategoryDao {
         limit: Int,
         offset: Int
     ): List<WorksEntity>
+
+    @Query(
+        """
+        SELECT w.*
+        FROM works w
+        INNER JOIN dynasties d ON w.dynasty_id = d.id
+        WHERE d.era_id = :eraId
+        ORDER BY w.sort_order ASC, w.id ASC
+        """
+    )
+    suspend fun getWorksByEraId(eraId: String): List<WorksEntity>
+
+    @Query(
+        """
+        SELECT w.*
+        FROM works w
+        WHERE w.dynasty_id = :dynastyId
+        ORDER BY w.sort_order ASC, w.id ASC
+        """
+    )
+    suspend fun getWorksByDynastyId(dynastyId: String): List<WorksEntity>
 
     @Query(
         """
@@ -89,6 +116,17 @@ interface CategoryDao {
         limit: Int,
         offset: Int
     ): List<WorksEntity>
+
+    @Query(
+        """
+        SELECT w.*
+        FROM work_cipais wc
+        INNER JOIN works w ON wc.work_id = w.id
+        WHERE wc.cipai_id = :cipaiId
+        ORDER BY w.sort_order ASC, w.id ASC
+        """
+    )
+    suspend fun getWorksByCipai(cipaiId: String): List<WorksEntity>
 
     @Query(
         """
