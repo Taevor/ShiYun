@@ -1277,7 +1277,7 @@ fun DetailScreen(
 }
 
 /**
- * 底部操作栏：辅助内容三大入口 [注释] [译文] [赏析]，严格居中，直接响应，即触即开
+ * 底部操作栏：辅助内容四大入口 [注] [译] [赏] [背景]，严格居中，直接响应，即触即开
  */
 @Composable
 private fun DetailBottomBar(
@@ -1295,7 +1295,7 @@ private fun DetailBottomBar(
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Row(
-            horizontalArrangement = Arrangement.spacedBy(16.dp),
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             AuxiliaryTab.entries.forEach { tab ->
@@ -1388,6 +1388,7 @@ private fun PoemTitleSection(
         Spacer(modifier = Modifier.height(10.dp))
 
         // 作者、朝代与体裁 (80% 正文字号联动)
+        // TODO: 作者主页未实现，v0.4.0 后续迭代补
         Text(
             text = work.formatAuthorDynastyGenre(),
             style = MaterialTheme.typography.bodySmall.copy(
@@ -2377,15 +2378,16 @@ private fun FavoriteHeartIcon(
 enum class AuxiliaryTab(val displayName: String, val shortName: String) {
     ANNOTATION("注释", "注"),
     TRANSLATION("译文", "译"),
-    APPRECIATION("赏析", "赏");
+    APPRECIATION("赏析", "赏"),
+    BACKGROUND("背景", "背景");
 }
 
 /**
- * 诗词辅助内容浮层面板 (注释、译文、赏析)
+ * 诗词辅助内容浮层面板 (注释、译文、赏析、创作背景)
  *
  * 规范约束：
  * 1. 底部固定高度独立浮层，覆盖正文底部区域，不挤压正文，不重新计算正文分页与排版；
- * 2. 顶部始终常驻「注释」「译文」「赏析」三个标签，水平严格居中对齐；
+ * 2. 顶部始终常驻「注释」「译文」「赏析」「背景」四个标签，水平严格居中对齐；
  * 3. 标签切换时平滑更新，内容为空时雅致展示「暂无相关内容」；
  * 4. 内部采用 LazyColumn 独立滚动，彻底解决垂直长内容（如《岳阳楼记》46条注释与长篇赏析）的完整流畅上下滑动；
  * 5. 手势与飞掠阻断下透，到达边界时不带动底层正文滚动。
@@ -2447,7 +2449,7 @@ fun AuxiliaryContentPanel(
         border = BorderStroke(0.6.dp, panelBorder),
     ) {
         Column(modifier = Modifier.fillMaxSize()) {
-            // 顶部控制条：居中固定三标签（注释 · 译文 · 赏析），点击与左右滑动手势双向联动
+            // 顶部控制条：居中固定四标签（注释 · 译文 · 赏析 · 背景），点击与左右滑动手势双向联动
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -2456,7 +2458,7 @@ fun AuxiliaryContentPanel(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Row(
-                    horizontalArrangement = Arrangement.spacedBy(24.dp),
+                    horizontalArrangement = Arrangement.spacedBy(16.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     AuxiliaryTab.entries.forEach { tab ->
@@ -2581,6 +2583,30 @@ fun AuxiliaryContentPanel(
                                     }
                                 } else {
                                     val paragraphs = appreciation.split("\n").map { it.trim() }.filter { it.isNotEmpty() }
+                                    items(paragraphs) { paragraph ->
+                                        Text(
+                                            text = paragraph,
+                                            style = MaterialTheme.typography.bodyMedium.copy(
+                                                fontFamily = activeFont,
+                                                fontSize = fontSize,
+                                                lineHeight = lineHeight,
+                                                letterSpacing = 0.3.sp,
+                                            ),
+                                            color = MaterialTheme.colorScheme.onSurface,
+                                            textAlign = TextAlign.Start,
+                                            modifier = Modifier.fillMaxWidth(),
+                                        )
+                                    }
+                                }
+                            }
+                            AuxiliaryTab.BACKGROUND -> {
+                                val background = auxiliary?.background?.trim()?.takeIf { it.isNotEmpty() }
+                                if (background == null) {
+                                    item {
+                                        EmptyAuxiliaryContent(message = "暂无相关内容", fontFamily = activeFont, fontSize = fontSize)
+                                    }
+                                } else {
+                                    val paragraphs = background.split("\n").map { it.trim() }.filter { it.isNotEmpty() }
                                     items(paragraphs) { paragraph ->
                                         Text(
                                             text = paragraph,

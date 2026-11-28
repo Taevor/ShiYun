@@ -1,189 +1,124 @@
 package com.shi.yun.data.local.dao
 
 import androidx.room.Dao
-import androidx.room.Insert
-import androidx.room.OnConflictStrategy
 import androidx.room.Query
-import com.shi.yun.data.local.entity.AuthorAliasEntity
-import com.shi.yun.data.local.entity.AuthorEntity
 import com.shi.yun.data.local.entity.CipaiEntity
 import com.shi.yun.data.local.entity.DynastyEntity
-import com.shi.yun.data.local.entity.ExternalSourceLinkEntity
-import com.shi.yun.data.local.entity.FormEntity
+import com.shi.yun.data.local.entity.EraEntity
 import com.shi.yun.data.local.entity.GenreEntity
 import com.shi.yun.data.local.entity.QupaiEntity
-import com.shi.yun.data.local.entity.TagEntity
-import com.shi.yun.data.local.entity.WorkEntity
+import com.shi.yun.data.local.entity.WorksEntity
 
 /**
- * 七维分类字典与分类检索数据访问对象 (CategoryDao)
+ * 分类字典与分维度检索数据访问对象 (CategoryDao) — v0.4.0
  */
 @Dao
 interface CategoryDao {
 
-    // ==================== 1. 朝代 (Dynasty) ====================
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
-    suspend fun insertDynasties(dynasties: List<DynastyEntity>)
+    @Query("SELECT * FROM eras ORDER BY sort_order ASC")
+    suspend fun getEras(): List<EraEntity>
 
-    @Query("SELECT * FROM dynasties ORDER BY sort_order ASC")
+    @Query("SELECT * FROM eras ORDER BY sort_order ASC")
+    suspend fun getAllEras(): List<EraEntity>
+
+    @Query("SELECT * FROM dynasties ORDER BY era_id ASC, sort_order ASC")
     suspend fun getAllDynasties(): List<DynastyEntity>
 
-    @Query("SELECT * FROM dynasties WHERE dynasty_id = :dynastyId")
-    suspend fun getDynastyById(dynastyId: String): DynastyEntity?
+    @Query("SELECT * FROM genres WHERE level = :level ORDER BY sort_order ASC")
+    suspend fun getGenres(level: Int = 1): List<GenreEntity>
 
-    // ==================== 2. 体裁 (Genre) ====================
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
-    suspend fun insertGenres(genres: List<GenreEntity>)
+    @Query("SELECT * FROM genres WHERE parent_id = :parentId ORDER BY sort_order ASC")
+    suspend fun getGenres(parentId: String): List<GenreEntity>
 
-    @Query("SELECT * FROM genres ORDER BY sort_order ASC")
-    suspend fun getAllGenres(): List<GenreEntity>
+    @Query("SELECT * FROM genres WHERE level = 1 ORDER BY sort_order ASC")
+    suspend fun getPrimaryGenres(): List<GenreEntity>
 
-    // ==================== 3. 形式 (Form) ====================
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
-    suspend fun insertForms(forms: List<FormEntity>)
+    @Query("SELECT * FROM genres WHERE parent_id = :parentId ORDER BY sort_order ASC")
+    suspend fun getSecondaryGenres(parentId: String): List<GenreEntity>
 
-    @Query("SELECT * FROM forms WHERE genre_id = :genreId ORDER BY sort_order ASC")
-    suspend fun getFormsByGenre(genreId: String): List<FormEntity>
-
-    // ==================== 4. 词牌 (Cipai) ====================
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
-    suspend fun insertCipais(cipais: List<CipaiEntity>)
-
-    @Query("SELECT * FROM cipais ORDER BY sort_order ASC")
+    @Query("SELECT * FROM cipais ORDER BY name ASC")
     suspend fun getAllCipais(): List<CipaiEntity>
 
-    // ==================== 5. 曲牌 (Qupai) ====================
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
-    suspend fun insertQupais(qupais: List<QupaiEntity>)
-
-    @Query("SELECT * FROM qupais ORDER BY sort_order ASC")
+    @Query("SELECT * FROM qupais ORDER BY name ASC")
     suspend fun getAllQupais(): List<QupaiEntity>
 
-    // ==================== 6. 专题标签 (Tag) ====================
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
-    suspend fun insertTags(tags: List<TagEntity>)
+    @Query(
+        """
+        SELECT w.*
+        FROM works w
+        INNER JOIN dynasties d ON w.dynasty_id = d.id
+        WHERE d.era_id = :eraId
+        ORDER BY w.sort_order ASC, w.id ASC
+        LIMIT :limit OFFSET :offset
+        """
+    )
+    suspend fun getWorksByEra(
+        eraId: String,
+        limit: Int,
+        offset: Int
+    ): List<WorksEntity>
 
-    @Query("SELECT * FROM tags WHERE tag_category = :category ORDER BY sort_order ASC")
-    suspend fun getTagsByCategory(category: String): List<TagEntity>
+    @Query(
+        """
+        SELECT DISTINCT w.*
+        FROM works w
+        INNER JOIN work_genres wg ON w.id = wg.work_id
+        WHERE w.dynasty_id = :dynastyId
+        ORDER BY w.sort_order ASC, w.id ASC
+        LIMIT :limit OFFSET :offset
+        """
+    )
+    suspend fun getWorksByDynastyPaged(
+        dynastyId: String,
+        limit: Int,
+        offset: Int
+    ): List<WorksEntity>
 
-    // ==================== 7. 作者 (Author) ====================
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
-    suspend fun insertAuthors(authors: List<AuthorEntity>)
+    @Query(
+        """
+        SELECT w.*
+        FROM work_genres wg
+        INNER JOIN works w ON wg.work_id = w.id
+        WHERE wg.genre_id = :genreId
+        ORDER BY w.sort_order ASC, w.id ASC
+        LIMIT :limit OFFSET :offset
+        """
+    )
+    suspend fun getWorksByGenrePaged(
+        genreId: String,
+        limit: Int,
+        offset: Int
+    ): List<WorksEntity>
 
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
-    suspend fun insertAuthorAliases(aliases: List<AuthorAliasEntity>)
+    @Query(
+        """
+        SELECT w.*
+        FROM work_cipais wc
+        INNER JOIN works w ON wc.work_id = w.id
+        WHERE wc.cipai_id = :cipaiId
+        ORDER BY w.sort_order ASC, w.id ASC
+        LIMIT :limit OFFSET :offset
+        """
+    )
+    suspend fun getWorksByCipaiPaged(
+        cipaiId: String,
+        limit: Int,
+        offset: Int
+    ): List<WorksEntity>
 
-    @Query("SELECT * FROM authors WHERE author_id = :authorId")
-    suspend fun getAuthorById(authorId: String): AuthorEntity?
-
-    @Query("SELECT * FROM authors WHERE standard_name = :name LIMIT 1")
-    suspend fun getAuthorByName(name: String): AuthorEntity?
-
-    @Query("""
-        SELECT a.* FROM authors a
-        INNER JOIN author_aliases aa ON a.author_id = aa.author_id
-        WHERE aa.alias_name = :aliasName
-        LIMIT 1
-    """)
-    suspend fun getAuthorByAlias(aliasName: String): AuthorEntity?
-
-    @Query("""
-        SELECT a.* FROM authors a
-        LEFT JOIN author_aliases aa ON a.author_id = aa.author_id
-        WHERE a.standard_name = :nameOrAlias OR aa.alias_name = :nameOrAlias
-        LIMIT 1
-    """)
-    suspend fun findAuthorByNameOrAlias(nameOrAlias: String): AuthorEntity?
-
-    @Query("SELECT * FROM author_aliases WHERE author_id = :authorId")
-    suspend fun getAliasesByAuthorId(authorId: String): List<AuthorAliasEntity>
-
-    @Query("SELECT * FROM authors ORDER BY sort_order ASC")
-    suspend fun getAllAuthors(): List<AuthorEntity>
-
-    // ==================== 8. 外部数据源与溯源定义 (ExternalSourceLink) ====================
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
-    suspend fun insertExternalSourceLinks(links: List<ExternalSourceLinkEntity>)
-
-    @Query("SELECT * FROM external_source_links WHERE link_id = :linkId")
-    suspend fun getExternalSourceLinkById(linkId: String): ExternalSourceLinkEntity?
-
-    @Query("SELECT * FROM external_source_links WHERE source_code = :sourceCode AND external_item_id = :itemId LIMIT 1")
-    suspend fun getExternalSourceLinkByCodeAndItem(sourceCode: String, itemId: String): ExternalSourceLinkEntity?
-
-    // ==================== 关联检索 (Filter Works by Dimension) ====================
-    @Query("""
-        SELECT w.* FROM works w
-        INNER JOIN work_versions wv ON w.work_id = wv.work_id
-        INNER JOIN work_version_classifications wvc ON wv.work_version_id = wvc.work_version_id
-        WHERE wvc.dimension_type = 'DYNASTY' AND wvc.classification_id = :dynastyId
-          AND w.identity_status != 'DEPRECATED'
-        GROUP BY w.work_id
-        ORDER BY w.sort_order ASC
-    """)
-    suspend fun getWorksByDynasty(dynastyId: String): List<WorkEntity>
-
-    @Query("""
-        SELECT w.* FROM works w
-        INNER JOIN work_versions wv ON w.work_id = wv.work_id
-        INNER JOIN work_version_classifications wvc ON wv.work_version_id = wvc.work_version_id
-        WHERE wvc.dimension_type = 'GENRE' AND wvc.classification_id = :genreId
-          AND w.identity_status != 'DEPRECATED'
-        GROUP BY w.work_id
-        ORDER BY w.sort_order ASC
-    """)
-    suspend fun getWorksByGenre(genreId: String): List<WorkEntity>
-
-    @Query("""
-        SELECT w.* FROM works w
-        INNER JOIN work_versions wv ON w.work_id = wv.work_id
-        INNER JOIN work_authors wa ON wv.work_version_id = wa.work_version_id
-        WHERE wa.author_id = :authorId AND w.identity_status != 'DEPRECATED'
-        GROUP BY w.work_id
-        ORDER BY w.sort_order ASC
-    """)
-    suspend fun getWorksByAuthor(authorId: String): List<WorkEntity>
-
-    @Query("SELECT * FROM genres WHERE genre_id = :genreId")
-    suspend fun getGenreById(genreId: String): GenreEntity?
-
-    @Query("SELECT * FROM forms WHERE form_id = :formId")
-    suspend fun getFormById(formId: String): FormEntity?
-
-    @Query("SELECT * FROM cipais WHERE cipai_id = :cipaiId")
-    suspend fun getCipaiById(cipaiId: String): CipaiEntity?
-
-    @Query("SELECT * FROM qupais WHERE qupai_id = :qupaiId")
-    suspend fun getQupaiById(qupaiId: String): QupaiEntity?
-
-    @Query("""
-        SELECT w.* FROM works w
-        INNER JOIN work_versions wv ON w.work_id = wv.work_id
-        INNER JOIN work_version_classifications wvc ON wv.work_version_id = wvc.work_version_id
-        LEFT JOIN genres g ON wvc.classification_id = g.genre_id
-        WHERE wvc.dimension_type = 'GENRE'
-          AND (wvc.classification_id IN (:candidates) OR g.standard_name IN (:candidates))
-          AND w.identity_status != 'DEPRECATED'
-        GROUP BY w.work_id
-        ORDER BY w.sort_order ASC
-    """)
-    suspend fun getWorksByGenreCandidates(candidates: List<String>): List<WorkEntity>
-
-    @Query("""
-        SELECT w.* FROM works w
-        INNER JOIN work_versions wv ON w.work_id = wv.work_id
-        LEFT JOIN work_version_classifications wvc ON wv.work_version_id = wvc.work_version_id AND wvc.dimension_type = 'DYNASTY'
-        LEFT JOIN dynasties d ON wvc.classification_id = d.dynasty_id
-        LEFT JOIN work_authors wa ON wv.work_version_id = wa.work_version_id
-        LEFT JOIN authors a ON wa.author_id = a.author_id
-        LEFT JOIN dynasties da ON a.dynasty_id = da.dynasty_id
-        WHERE w.identity_status != 'DEPRECATED'
-          AND (wvc.classification_id = :dynasty
-               OR d.standard_name = :dynasty
-               OR a.dynasty_id = :dynasty
-               OR da.standard_name = :dynasty)
-        GROUP BY w.work_id
-        ORDER BY w.sort_order ASC
-    """)
-    suspend fun getWorksByDynastyFlexible(dynasty: String): List<WorkEntity>
+    @Query(
+        """
+        SELECT w.*
+        FROM work_qupais wq
+        INNER JOIN works w ON wq.work_id = w.id
+        WHERE wq.qupai_id = :qupaiId
+        ORDER BY w.sort_order ASC, w.id ASC
+        LIMIT :limit OFFSET :offset
+        """
+    )
+    suspend fun getWorksByQupaiPaged(
+        qupaiId: String,
+        limit: Int,
+        offset: Int
+    ): List<WorksEntity>
 }

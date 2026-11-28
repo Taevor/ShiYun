@@ -1,6 +1,5 @@
 package com.shi.yun.data.local.importer.pipeline
 
-import com.shi.yun.data.local.importer.WorkImportPrechecker
 import com.shi.yun.data.local.importer.merger.MergeDimension
 import com.shi.yun.data.local.importer.merger.MultiSourceMergeAudit
 import com.shi.yun.data.local.importer.merger.MultiSourceWorkMerger
@@ -101,7 +100,6 @@ data class PipelineResult(
  */
 class OfflineDataPipeline(
     private val merger: MultiSourceWorkMerger = MultiSourceWorkMerger(),
-    private val prechecker: WorkImportPrechecker? = null,
     private val poemsDbParser: PoemsDbParser = PoemsDbParser(),
     private val poetryCnParser: PoetryCnParser = PoetryCnParser(),
     private val chinesePoetryParser: ChinesePoetryParser = ChinesePoetryParser()
@@ -212,12 +210,8 @@ class OfflineDataPipeline(
             mergedWorks.add(audit.resolvedItem)
         }
 
-        // 6. 调用 WorkImportPrechecker 执行导入前预检 (若已装配)
-        val precheckSummary = prechecker?.let { pc ->
-            runBlockingCatching { pc.precheckBatch(mergedWorks) }
-        }
-
-        // 7. 统计指标计算与四类追溯指标严格核算
+        // 6. 统计指标计算与四类追溯指标严格核算
+        val precheckSummary: BatchPrecheckSummary? = null
         var missingTitle = 0
         var missingContent = 0
         var missingAuthor = 0
@@ -405,13 +399,5 @@ class OfflineDataPipeline(
 
     private fun normalizeClassicalText(text: String): String {
         return text.replace(Regex("[\\s\\p{Punct}，。！？；：“”‘’（）《》、·—…]+"), "").trim()
-    }
-
-    private fun <T> runBlockingCatching(block: suspend () -> T): T? {
-        return try {
-            kotlinx.coroutines.runBlocking { block() }
-        } catch (e: Exception) {
-            null
-        }
     }
 }

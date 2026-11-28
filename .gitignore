@@ -99,5 +99,9 @@ check_source.py
 !/.gitignore
 !/README.md
 !/LICENSE
-!/CHANGELOG.md
 !/NOTICE.md
+
+# 本地开发记录与更新日志（不纳入 Git 版本控制）
+/诗云项目更新记录.md
+/诗云项目_AI完整开发历程.md
+/CHANGELOG.md

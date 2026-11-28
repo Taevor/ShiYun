@@ -2,18 +2,25 @@ package com.shi.yun.data.local.repository
 
 import com.shi.yun.common.log.AppLogger
 import com.shi.yun.data.local.ShiYunDatabase
-import com.shi.yun.data.local.dao.AnthologyDao
+import com.shi.yun.data.local.UserDataDatabase
 import com.shi.yun.data.local.dao.CategoryDao
-import com.shi.yun.data.local.dao.FavoriteDao
-import com.shi.yun.data.local.dao.ReleaseDao
+import com.shi.yun.data.local.dao.CollectionDao
+import com.shi.yun.data.local.dao.QuoteDao
+import com.shi.yun.data.local.dao.SearchDao
+import com.shi.yun.data.local.dao.UserDao
 import com.shi.yun.data.local.dao.WorkDao
+import com.shi.yun.data.local.entity.EraEntity
+import com.shi.yun.data.local.entity.GenreEntity
+import com.shi.yun.data.local.entity.UserAnthologyEntity
+import com.shi.yun.data.local.entity.UserAnthologyItemEntity
 import com.shi.yun.data.local.entity.UserFavoriteEntity
-import com.shi.yun.data.local.entity.WorkEntity
-import com.shi.yun.data.local.entity.WorkVersionEntity
-import com.shi.yun.data.local.mapper.WorkEntityMapper
+import com.shi.yun.data.local.entity.UserNoteEntity
+import com.shi.yun.data.local.entity.WorksEntity
+import com.shi.yun.data.local.mapper.AuxiliaryContentMapper
+import com.shi.yun.data.local.mapper.CollectionMapper
+import com.shi.yun.data.local.mapper.WorkDetailMapper
+import com.shi.yun.data.local.mapper.WorkListItemMapper
 import com.shi.yun.data.model.Anthology
-import com.shi.yun.data.model.AnthologyItem
-import com.shi.yun.data.local.entity.ComponentType
 import com.shi.yun.data.model.AnthologyWorkItem
 import com.shi.yun.data.model.AuxiliaryContent
 import com.shi.yun.data.model.Genre
@@ -34,48 +41,49 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 /**
- * 基于 Room 关系数据库的诗词数据仓库实现 (RoomWorkRepository)
+ * 诗云 v0.4.0 双库协同数据仓库实现 ([RoomWorkRepository])
  *
- * 严格按照诗云数据库 V1.0 架构与规范实现：
- * 1. 面向统一 [WorkRepository] 接口，具备与 [com.shi.yun.data.repository.LocalJsonWorkRepository] 100% 行为对齐的读取与操作能力；
- * 2. 多表数据聚合组装：通过 [WorkEntityMapper] 将六大业务区域的规范表结构安全映射至现有 [Work] 领域模型；
- * 3. 版本解析策略：优先读取当前激活发布指针 (app_release_pointer) 绑定的版本；若未设置发布指针，后备使用该作品的最新版本 (version_code 降序首位)；
- * 4. 严守业务隔离与安全底线：五维内容组件严格解耦，创作背景与文学赏析严格隔离，作者生平不泄露至作品组件；
- * 5. 用户资产独立安全：收藏直接持久化至 user_favorites 表，具备强外键保护与响应式 [StateFlow] 实时同步。
+ * 面向统一 [WorkRepository] 接口，协同操作：
+ * - [ShiYunDatabase]：只读内容库 (`shiyun.db`)
+ * - [UserDataDatabase]：独立用户资产库 (`user_data.db`)
  */
 class RoomWorkRepository(
-    private val workDao: WorkDao,
-    private val categoryDao: CategoryDao,
-    private val releaseDao: ReleaseDao,
-    private val favoriteDao: FavoriteDao,
-    private val anthologyDao: AnthologyDao,
+    contentDb: ShiYunDatabase,
+    userDb: UserDataDatabase,
     private val dispatcher: CoroutineDispatcher = Dispatchers.IO
 ) : WorkRepository {
 
-    constructor(
-        database: ShiYunDatabase,
-        dispatcher: CoroutineDispatcher = Dispatchers.IO
-    ) : this(
-        workDao = database.workDao(),
-        categoryDao = database.categoryDao(),
-        releaseDao = database.releaseDao(),
-        favoriteDao = database.favoriteDao(),
-        anthologyDao = database.anthologyDao(),
-        dispatcher = dispatcher
-    )
+    private val workDao: WorkDao = contentDb.workDao()
+    private val categoryDao: CategoryDao = contentDb.categoryDao()
+    private val searchDao: SearchDao = contentDb.searchDao()
+    private val quoteDao: QuoteDao = contentDb.quoteDao()
+    private val collectionDao: CollectionDao = contentDb.collectionDao()
+    private val userDao: UserDao = userDb.userDao()
 
     private val repositoryScope = CoroutineScope(dispatcher + SupervisorJob())
     private val _favoriteIdsFlow = MutableStateFlow<Set<String>>(emptySet())
     override val favoriteIdsFlow: StateFlow<Set<String>> = _favoriteIdsFlow.asStateFlow()
 
+    @Volatile
+    private var cachedDynastyNames: Map<String, String>? = null
+
+    @Volatile
+    private var cachedAuthorNames: Map<String, String>? = null
+
+    @Volatile
+    private var cachedWorkGenres: Map<String, Genre>? = null
+
+    @Volatile
+    private var cachedWorkList: List<WorkListItem>? = null
+
+    @Volatile
+    private var cachedAnthologies: List<Anthology>? = null
+
     init {
         repositoryScope.launch {
             try {
-                val initialIds = favoriteDao.getAllFavoriteWorkIds()
-                _favoriteIdsFlow.value = initialIds.toSet()
-                favoriteDao.getAllFavoriteWorkIdsFlow().collect { ids ->
-                    _favoriteIdsFlow.value = ids.toSet()
-                }
+                val favorites = userDao.getAllFavorites()
+                _favoriteIdsFlow.value = favorites.map { it.workId }.toSet()
             } catch (e: Exception) {
                 AppLogger.w("RoomWorkRepository", "收藏流初始化异常: ${e.message}")
             }
@@ -83,435 +91,599 @@ class RoomWorkRepository(
     }
 
     override suspend fun getAllWorks(): List<Work> = withContext(dispatcher) {
-        val activeWorks = workDao.getAllActiveWorks()
-        activeWorks.mapNotNull { buildWork(it) }
+        val result = mutableListOf<Work>()
+        val pageSize = 500
+        var offset = 0
+        while (true) {
+            val page = workDao.getWorksPaged(limit = pageSize, offset = offset)
+            if (page.isEmpty()) break
+            for (entity in page) {
+                if (!entity.status.equals("DEPRECATED", ignoreCase = true)) {
+                    getWorkById(entity.id)?.let { result.add(it) }
+                }
+            }
+            if (page.size < pageSize) break
+            offset += pageSize
+        }
+        result
     }
-
-    @Volatile
-    private var cachedWorkList: List<WorkListItem>? = null
 
     override suspend fun getWorkList(): List<WorkListItem> = withContext(dispatcher) {
         cachedWorkList?.let { return@withContext it }
-        val startTime = System.currentTimeMillis()
-        val projections = workDao.getAllWorkListProjections()
-        val list = projections.map { proj ->
-            val resolvedGenre = Genre.fromCodeOrNull(proj.genreCode)
-                ?: Genre.entries.firstOrNull { it.displayName == proj.genreCode }
-                ?: when {
-                    proj.genreCode?.contains("词", ignoreCase = true) == true -> Genre.CI
-                    proj.genreCode?.contains("曲", ignoreCase = true) == true -> Genre.QU
-                    proj.genreCode?.contains("文", ignoreCase = true) == true -> Genre.WEN
-                    else -> Genre.POEM
-                }
-            WorkListItem(
-                id = proj.workId,
-                title = proj.standardTitle,
-                author = proj.authorName?.takeIf { it.isNotBlank() } ?: "佚名",
-                dynasty = proj.dynastyName ?: "",
-                genre = resolvedGenre,
-                excerpt = proj.excerpt ?: ""
-            )
+        val startMs = System.currentTimeMillis()
+        val dynastyMap = getDynastyNameMap()
+        val authorMap = getWorkAuthorNameMap()
+        val genreMap = getWorkGenreMap()
+
+        val list = mutableListOf<WorkListItem>()
+        val pageSize = 1000
+        var offset = 0
+        while (true) {
+            val page = workDao.getWorksPaged(limit = pageSize, offset = offset)
+            if (page.isEmpty()) break
+            for (entity in page) {
+                if (entity.status.equals("DEPRECATED", ignoreCase = true)) continue
+                list.add(
+                    WorkListItemMapper.fromWork(
+                        work = entity,
+                        authorName = authorMap[entity.id],
+                        dynastyName = entity.dynastyId?.let { dynastyMap[it] },
+                        genre = genreMap[entity.id] ?: Genre.POEM
+                    )
+                )
+            }
+            if (page.size < pageSize) break
+            offset += pageSize
         }
         cachedWorkList = list
-        val duration = System.currentTimeMillis() - startTime
-        AppLogger.i("RoomWorkRepository", "轻量作品列表单次投影装载成功: 总数=${list.size}首, 耗时=${duration}ms")
+        val duration = System.currentTimeMillis() - startMs
+        AppLogger.i("RoomWorkRepository", "v0.4.0 作品列表装载完成: 总数=${list.size}首, 耗时=${duration}ms")
         list
     }
 
-    @Volatile
-    private var cachedRecommendationCandidateIds: List<String>? = null
+    /**
+     * v0.4.0 分页作品列表查询
+     */
+    suspend fun getWorksPaged(limit: Int, offset: Int): List<WorkListItem> = withContext(dispatcher) {
+        val page = workDao.getWorksPaged(limit = limit, offset = offset)
+        if (page.isEmpty()) return@withContext emptyList()
+        val dynastyMap = getDynastyNameMap()
+        val authorMap = getWorkAuthorNameMap()
+        val genreMap = getWorkGenreMap()
+        page.filterNot { it.status.equals("DEPRECATED", ignoreCase = true) }
+            .map { entity ->
+                val resolvedAuthor = authorMap[entity.id]
+                    ?: workDao.getAuthorsByWorkId(entity.id).joinToString("、") { it.author.name }
+                val resolvedGenre = genreMap[entity.id]
+                    ?: WorkDetailMapper.resolveGenre(workDao.getGenresByWorkId(entity.id))
+                WorkListItemMapper.fromWork(
+                    work = entity,
+                    authorName = resolvedAuthor,
+                    dynastyName = entity.dynastyId?.let { dynastyMap[it] },
+                    genre = resolvedGenre
+                )
+            }
+    }
 
     override suspend fun getHomeRecommendations(count: Int): List<Work> = withContext(dispatcher) {
-        val startTime = System.currentTimeMillis()
+        val startMs = System.currentTimeMillis()
+        val targetCount = count.coerceAtLeast(1)
+        val collected = LinkedHashMap<String, Work>()
+
         try {
-            var candidateIds = cachedRecommendationCandidateIds
-            if (candidateIds == null || candidateIds.isEmpty()) {
-                candidateIds = workDao.getWorkIdsByRelease("release_v1_1")
-                if (candidateIds.isEmpty()) {
-                    candidateIds = workDao.getWorkIdsByRelease("release_v1_0")
-                }
-                cachedRecommendationCandidateIds = candidateIds
-            }
-
-            val targetCount = count.coerceAtLeast(1)
-            // 采样倍数：为了严格过滤非诗体裁及不满足对仗双句条件的作品，采样 3 倍候选集
-            val sampleSize = (targetCount * 3).coerceAtLeast(60)
-            val selectedIds = if (!candidateIds.isNullOrEmpty()) {
-                candidateIds.shuffled().take(sampleSize)
-            } else {
-                emptyList()
-            }
-
-            if (selectedIds.isEmpty()) {
-                val duration = System.currentTimeMillis() - startTime
-                AppLogger.w("RoomWorkRepository", "推荐候选集为空，回退到普通列表装载 (耗时=${duration}ms)")
-                return@withContext getWorkList()
-                    .map { it.toWork() }
-                    .filter { it.genre == Genre.POEM && PoemCoupletExtractor.extractCouplet(it) != null }
-                    .shuffled()
-                    .take(targetCount)
-            }
-
-            val projections = workDao.getWorkListProjectionsByIds(selectedIds)
-            val works: List<Work> = projections.mapNotNull { proj ->
-                val resolvedGenre = Genre.fromCodeOrNull(proj.genreCode)
-                    ?: Genre.entries.firstOrNull { it.displayName == proj.genreCode }
-                    ?: when {
-                        proj.genreCode?.contains("词", ignoreCase = true) == true -> Genre.CI
-                        proj.genreCode?.contains("曲", ignoreCase = true) == true -> Genre.QU
-                        proj.genreCode?.contains("文", ignoreCase = true) == true -> Genre.WEN
-                        else -> Genre.POEM
+            if (targetCount == 1) {
+                repeat(8) {
+                    val quote = quoteDao.getRandomQuote()
+                    val workId = quote?.workId
+                    if (workId != null) {
+                        val work = buildWorkWithExcerpt(workId, quote.quoteText)
+                        if (work != null && work.genre == Genre.POEM && PoemCoupletExtractor.extractCouplet(work) != null) {
+                            collected[work.id] = work
+                            val duration = System.currentTimeMillis() - startMs
+                            AppLogger.i("RoomWorkRepository", "首页名句推荐装载成功(单条): 耗时=${duration}ms")
+                            return@withContext collected.values.toList()
+                        }
                     }
-                val candidateWork = Work(
-                    id = proj.workId,
-                    title = proj.standardTitle,
-                    author = proj.authorName?.takeIf { it.isNotBlank() } ?: "佚名",
-                    dynasty = proj.dynastyName ?: "",
-                    genre = resolvedGenre,
-                    content = proj.fullContent ?: "",
-                    excerpt = proj.excerpt ?: ""
-                )
-                if (candidateWork.genre == Genre.POEM && PoemCoupletExtractor.extractCouplet(candidateWork) != null) {
-                    candidateWork
-                } else {
-                    null
                 }
-            }.take(targetCount)
+            }
 
-            val duration = System.currentTimeMillis() - startTime
-            AppLogger.i("RoomWorkRepository", "首页极速推荐集装载成功: count=${works.size}, 耗时=${duration}ms")
-            works
+            val candidateOffsets = listOf((0..40).random() * 200, 0)
+            val batchSize = (targetCount * 3).coerceAtLeast(60)
+            for (offset in candidateOffsets) {
+                if (collected.size >= targetCount) break
+                val quotes = quoteDao.getQuotesPaged(limit = batchSize, offset = offset)
+                if (quotes.isEmpty()) continue
+                for (quote in quotes.shuffled()) {
+                    if (collected.size >= targetCount) break
+                    val workId = quote.workId ?: continue
+                    if (collected.containsKey(workId)) continue
+                    val work = buildWorkWithExcerpt(workId, quote.quoteText) ?: continue
+                    if (work.genre == Genre.POEM && PoemCoupletExtractor.extractCouplet(work) != null) {
+                        collected[workId] = work
+                    }
+                }
+            }
+
+            if (collected.size < targetCount) {
+                val fallbackWorks = workDao.getWorksPaged(limit = (targetCount * 4).coerceAtLeast(80), offset = 0)
+                for (entity in fallbackWorks.shuffled()) {
+                    if (collected.size >= targetCount) break
+                    if (collected.containsKey(entity.id)) continue
+                    val work = getWorkById(entity.id) ?: continue
+                    if (work.genre == Genre.POEM && PoemCoupletExtractor.extractCouplet(work) != null) {
+                        collected[work.id] = work
+                    }
+                }
+            }
+
+            val duration = System.currentTimeMillis() - startMs
+            AppLogger.i("RoomWorkRepository", "首页推荐集装载成功: count=${collected.size}, 耗时=${duration}ms")
+            collected.values.take(targetCount)
         } catch (e: Exception) {
-            val duration = System.currentTimeMillis() - startTime
+            val duration = System.currentTimeMillis() - startMs
             AppLogger.e("RoomWorkRepository", "首页推荐集装载失败: 耗时=${duration}ms, 原因=${e.message}", e)
-            getWorkList()
-                .map { it.toWork() }
-                .filter { it.genre == Genre.POEM && PoemCoupletExtractor.extractCouplet(it) != null }
-                .shuffled()
-                .take(count)
+            emptyList()
         }
     }
 
     override suspend fun getWorkById(id: String): Work? = withContext(dispatcher) {
-        val startMs = System.currentTimeMillis()
-        val work = workDao.getWorkById(id)
-        if (work == null || work.identityStatus.equals("DEPRECATED", ignoreCase = true)) {
-            val duration = System.currentTimeMillis() - startMs
-            AppLogger.dataOp("getWorkById", id, "NOT_FOUND", duration)
-            return@withContext null
-        }
-        val res = buildWork(work)
-        val duration = System.currentTimeMillis() - startMs
-        AppLogger.dataOp("getWorkById", id, if (res != null) "SUCCESS" else "BUILD_FAILED", duration, res?.title)
-        res
+        buildWorkWithExcerpt(id, excerptOverride = null)
     }
 
-    /**
-     * 统一解析作品当前生效的版本实体（优先读取激活发布指针所指向的版本，后备降序首位的最新版本）
-     * 保证正文内容与辅助内容（注释、译文、赏析）始终使用 100% 相同一致的版本
-     *
-     * 严格安全约束：
-     * 1. 只有版本实体非空且其所属作品 workId 与目标 workId 完全一致时，才采用该版本；
-     * 2. 若版本不存在、所属作品不匹配（防止跨作品错配）或发布指针为空，一律安全回退到该作品自身版本列表（按 version_code DESC 降序取最高版本）；
-     * 3. 绝不泄露返回其他作品的版本。
-     */
-    internal suspend fun resolveActiveWorkVersion(workId: String): WorkVersionEntity? {
-        val versionId = releaseDao.getActiveVersionIdForWork(workId)
-        val candidateVersion = if (versionId != null) workDao.getVersionById(versionId) else null
-        return if (candidateVersion != null && candidateVersion.workId == workId) {
-            candidateVersion
-        } else {
-            workDao.getVersionsByWorkId(workId).firstOrNull()
+    private suspend fun buildWorkWithExcerpt(id: String, excerptOverride: String?): Work? {
+        val detail = workDao.getWorkDetail(id) ?: return null
+        if (detail.work.status.equals("DEPRECATED", ignoreCase = true)) {
+            return null
         }
+        val orderedAuthors = workDao.getAuthorsByWorkId(id)
+        val dynastyMap = getDynastyNameMap()
+        val dynastyName = detail.work.dynastyId?.let { dynastyMap[it] } ?: ""
+        return WorkDetailMapper.toDomain(
+            detail = detail,
+            dynastyName = dynastyName,
+            orderedAuthors = orderedAuthors,
+            excerptOverride = excerptOverride
+        )
     }
 
     override suspend fun getAuxiliaryContent(workId: String): AuxiliaryContent? = withContext(dispatcher) {
-        val startMs = System.currentTimeMillis()
-        val version = resolveActiveWorkVersion(workId)
-        if (version == null) {
-            val duration = System.currentTimeMillis() - startMs
-            AppLogger.dataOp("getAuxiliaryContent", workId, "NO_VERSION", duration)
-            return@withContext null
-        }
-        val components = workDao.getComponentsByVersionId(version.workVersionId)
-        val auxComponents = components.filter {
-            it.componentType == ComponentType.ANNOTATION.code ||
-            it.componentType == ComponentType.TRANSLATION.code ||
-            it.componentType == ComponentType.APPRECIATION.code ||
-            it.componentType == ComponentType.BACKGROUND.code
-        }
-        if (auxComponents.isEmpty()) {
-            val duration = System.currentTimeMillis() - startMs
-            AppLogger.dataOp("getAuxiliaryContent", workId, "EMPTY", duration)
-            return@withContext null
-        }
-
-        val componentIds = auxComponents.map { it.componentId }
-        val attributions = if (componentIds.isNotEmpty()) {
-            workDao.getAttributionsByComponentIds(componentIds)
-        } else emptyList()
-
-        val sourceLinkIds = attributions.mapNotNull { it.externalSourceLinkId }.distinct()
-        val externalSourceLinks = if (sourceLinkIds.isNotEmpty()) {
-            workDao.getExternalSourceLinksByIds(sourceLinkIds)
-        } else emptyList()
-
-        val sourceLinkMap = externalSourceLinks.associateBy { it.linkId }
-
-        val res = WorkEntityMapper.resolveAuxiliary(auxComponents, attributions, sourceLinkMap)
-        val duration = System.currentTimeMillis() - startMs
-        AppLogger.dataOp("getAuxiliaryContent", workId, "SUCCESS", duration, "组件数=${auxComponents.size}")
-        res
+        val components = workDao.getComponentsByWorkId(workId)
+        AuxiliaryContentMapper.toDomain(components)
     }
 
     override suspend fun getRandomWork(): Work? = withContext(dispatcher) {
-        val randomWork = workDao.getRandomWork() ?: return@withContext null
-        buildWork(randomWork)
+        val quoteWorkId = quoteDao.getRandomQuote()?.workId
+        if (quoteWorkId != null) {
+            getWorkById(quoteWorkId)?.let { return@withContext it }
+        }
+        val fallback = workDao.getWorksPaged(limit = 50, offset = 0).randomOrNull() ?: return@withContext null
+        getWorkById(fallback.id)
     }
 
     override suspend fun getWorksByGenre(genre: String): List<Work> = withContext(dispatcher) {
         val trimmed = genre.trim()
         if (trimmed.isEmpty()) return@withContext emptyList()
 
-        val parsedGenre = Genre.fromCodeOrNull(trimmed)
-        val candidates = if (parsedGenre != null) {
-            listOf(parsedGenre.code, parsedGenre.code.uppercase(), "genre_${parsedGenre.code}", parsedGenre.displayName)
-        } else {
-            listOf(trimmed, trimmed.lowercase(), trimmed.uppercase(), "genre_$trimmed")
-        }
+        val genreIds = resolveGenreIds(trimmed)
+        if (genreIds.isEmpty()) return@withContext emptyList()
 
-        val matchingWorks = categoryDao.getWorksByGenreCandidates(candidates)
-        matchingWorks.mapNotNull { buildWork(it) }
-    }
+        val dynastyMap = getDynastyNameMap()
+        val authorMap = getWorkAuthorNameMap()
+        val seenIds = HashSet<String>()
+        val result = mutableListOf<Work>()
 
-    override suspend fun getWorksByDynasty(dynasty: String): List<Work> = withContext(dispatcher) {
-        val trimmed = dynasty.trim()
-        if (trimmed.isEmpty()) return@withContext emptyList()
-
-        val matchingWorks = categoryDao.getWorksByDynastyFlexible(trimmed)
-        matchingWorks.mapNotNull { buildWork(it) }
-    }
-
-    override suspend fun searchWorks(keyword: String): List<Work> = withContext(dispatcher) {
-        val startMs = System.currentTimeMillis()
-        val trimmed = keyword.trim()
-        if (trimmed.isEmpty()) return@withContext emptyList()
-
-        val daoStartMs = System.currentTimeMillis()
-        val projections = workDao.searchWorkProjections(trimmed, limit = 100)
-        val daoDuration = System.currentTimeMillis() - daoStartMs
-
-        val mapStartMs = System.currentTimeMillis()
-        val list = projections.map { proj ->
-            val resolvedGenre = Genre.fromCodeOrNull(proj.genreCode)
-                ?: Genre.entries.firstOrNull { it.displayName == proj.genreCode }
-                ?: when {
-                    proj.genreCode?.contains("词", ignoreCase = true) == true -> Genre.CI
-                    proj.genreCode?.contains("曲", ignoreCase = true) == true -> Genre.QU
-                    proj.genreCode?.contains("文", ignoreCase = true) == true -> Genre.WEN
-                    else -> Genre.POEM
+        for (genreId in genreIds) {
+            val resolvedGenre = mapGenreIdToDomain(genreId)
+            val pageSize = 1000
+            var offset = 0
+            while (true) {
+                val page = categoryDao.getWorksByGenrePaged(genreId = genreId, limit = pageSize, offset = offset)
+                if (page.isEmpty()) break
+                for (entity in page) {
+                    if (entity.status.equals("DEPRECATED", ignoreCase = true)) continue
+                    if (!seenIds.add(entity.id)) continue
+                    val listItem = WorkListItemMapper.fromWork(
+                        work = entity,
+                        authorName = authorMap[entity.id],
+                        dynastyName = entity.dynastyId?.let { dynastyMap[it] },
+                        genre = resolvedGenre
+                    )
+                    result.add(listItem.toWork().copy(content = entity.content))
                 }
-            WorkListItem(
-                id = proj.workId,
-                title = proj.standardTitle,
-                author = proj.authorName?.takeIf { it.isNotBlank() } ?: "佚名",
-                dynasty = proj.dynastyName ?: "",
-                genre = resolvedGenre,
-                excerpt = proj.excerpt ?: ""
-            ).toWork()
-        }
-        val mapDuration = System.currentTimeMillis() - mapStartMs
-        val totalDuration = System.currentTimeMillis() - startMs
-        AppLogger.i("RoomWorkRepository", "单次投影搜索完成: 关键词='$trimmed', 命中=${list.size}首, DAO耗时=${daoDuration}ms, 转换耗时=${mapDuration}ms, 总耗时=${totalDuration}ms")
-        AppLogger.dataOp("searchWorks", "len=${trimmed.length}", "SUCCESS", totalDuration, "命中=${list.size}首 (DAO=${daoDuration}ms, MAP=${mapDuration}ms)")
-        list
-    }
-
-    override suspend fun getFavoriteWorks(): List<Work> = withContext(dispatcher) {
-        val favEntities = favoriteDao.getFavoriteWorks()
-        favEntities.mapNotNull { buildWork(it) }
-    }
-
-    override suspend fun toggleFavorite(id: String): Boolean = withContext(dispatcher) {
-        val startMs = System.currentTimeMillis()
-        // 验证目标作品是否真实存在
-        val work = workDao.getWorkById(id)
-        if (work == null || work.identityStatus.equals("DEPRECATED", ignoreCase = true)) {
-            val duration = System.currentTimeMillis() - startMs
-            AppLogger.dataOp("toggleFavorite", id, "FAIL", duration, "目标作品不存在或已被废弃")
-            AppLogger.w("RoomWorkRepository", "收藏操作忽略: 目标作品不存在或已被废弃: $id")
-            return@withContext false
-        }
-
-        val isFav = favoriteDao.isFavorite(id)
-        if (isFav) {
-            favoriteDao.deleteFavoriteByWorkId(id)
-            _favoriteIdsFlow.update { it - id }
-            val duration = System.currentTimeMillis() - startMs
-            AppLogger.dataOp("toggleFavorite", id, "SUCCESS", duration, "取消收藏")
-            AppLogger.i("RoomWorkRepository", "取消收藏作品: id=$id")
-            false
-        } else {
-            favoriteDao.insertFavorite(
-                UserFavoriteEntity(
-                    favoriteId = "fav_${id}_${System.currentTimeMillis()}",
-                    workId = id,
-                    createdAtEpochMs = System.currentTimeMillis()
-                )
-            )
-            _favoriteIdsFlow.update { it + id }
-            val duration = System.currentTimeMillis() - startMs
-            AppLogger.dataOp("toggleFavorite", id, "SUCCESS", duration, "加入收藏")
-            AppLogger.i("RoomWorkRepository", "加入收藏作品: id=$id")
-            true
-        }
-    }
-
-    private var cachedAnthologies: List<Anthology>? = null
-
-    override suspend fun getAnthologies(): List<Anthology> = withContext(dispatcher) {
-        cachedAnthologies?.let { return@withContext it }
-        val booksWithCount = anthologyDao.getAllAnthologyBooksWithCount()
-        val result = booksWithCount.map { b ->
-            val cleanDesc = b.description.trim().takeIf {
-                it.isNotEmpty() && !it.contains("海棠") && !it.contains("保序")
-            } ?: ""
-            val rawEditionNote = b.edition_note.trim().takeIf {
-                it.isNotEmpty() && !it.contains("海棠") && !it.contains("保序")
-            }
-            val effectiveEditionNote = rawEditionNote ?: cleanDesc
-            Anthology(
-                id = b.book_id,
-                code = b.book_code,
-                name = b.standard_title,
-                compiler = b.compiler,
-                dynasty = "",
-                targetCount = b.item_count,
-                editionNote = effectiveEditionNote,
-                description = cleanDesc
-            )
-        }
-        cachedAnthologies = result
-        result
-    }
-
-    override suspend fun getAnthologyById(id: String): Anthology? = withContext(dispatcher) {
-        val book = anthologyDao.getAnthologyBookById(id)
-            ?: anthologyDao.getAnthologyBookByCode(id)
-            ?: return@withContext null
-
-        val latestVersion = anthologyDao.getLatestBookVersion(book.bookId)
-        val count = anthologyDao.getItemCountByBookId(book.bookId)
-        val rawEditionNote = latestVersion?.editionNote?.trim()?.takeIf {
-            it.isNotEmpty() && !it.contains("海棠") && !it.contains("保序")
-        }
-        val cleanDesc = book.description?.trim()?.takeIf {
-            it.isNotEmpty() && !it.contains("海棠") && !it.contains("保序")
-        } ?: ""
-        val effectiveEditionNote = rawEditionNote ?: cleanDesc
-        Anthology(
-            id = book.bookId,
-            code = book.bookCode,
-            name = book.standardTitle,
-            compiler = book.compiler ?: "",
-            dynasty = "",
-            targetCount = count,
-            editionNote = effectiveEditionNote,
-            description = cleanDesc
-        )
-    }
-
-    override suspend fun getWorksByAnthology(anthologyId: String): List<AnthologyWorkItem> = withContext(dispatcher) {
-        val book = anthologyDao.getAnthologyBookById(anthologyId)
-            ?: anthologyDao.getAnthologyBookByCode(anthologyId)
-            ?: return@withContext emptyList()
-
-        val items = anthologyDao.getItemsByBookId(book.bookId)
-        val result = ArrayList<AnthologyWorkItem>(items.size)
-        val workListMap = getWorkList().associateBy { it.id }
-
-        for (item in items) {
-            val work = workListMap[item.workId]?.toWork() ?: getWorkById(item.workId)
-            if (work != null) {
-                val node = anthologyDao.getNodeById(item.nodeId)
-                val domainItem = AnthologyItem(
-                    id = item.itemId,
-                    anthologyId = book.bookId,
-                    workId = item.workId,
-                    orderIndex = item.itemOrder,
-                    volume = node?.nodeTitle ?: ""
-                )
-                result.add(AnthologyWorkItem(domainItem, work))
-            } else {
-                AppLogger.w("RoomWorkRepository", "选本条目关联作品不存在: book=${book.bookId}, work=${item.workId}")
+                if (page.size < pageSize) break
+                offset += pageSize
             }
         }
         result
     }
 
     /**
-     * 根据作品实体组装完整的 [Work] 领域模型
+     * v0.4.0 分页体裁筛选
      */
-    private suspend fun buildWork(work: WorkEntity): Work? {
-        // 1. 确定当前展示的作品版本（统一版本解析策略，保证正文与辅助组件版本强一致）
-        val version = resolveActiveWorkVersion(work.workId) ?: return null
+    suspend fun getWorksByGenrePaged(genreId: String, limit: Int, offset: Int): List<WorkListItem> = withContext(dispatcher) {
+        val page = categoryDao.getWorksByGenrePaged(genreId, limit, offset)
+        mapWorksToListItems(page, forcedGenre = mapGenreIdToDomain(genreId))
+    }
 
-        // 2. 获取该版本挂载的内容组件
-        val components = workDao.getComponentsByVersionId(version.workVersionId)
-        val versionContents = workDao.getVersionContents(version.workVersionId)
+    override suspend fun getWorksByDynasty(dynasty: String): List<Work> = withContext(dispatcher) {
+        val trimmed = dynasty.trim()
+        if (trimmed.isEmpty()) return@withContext emptyList()
 
-        // 3. 获取作者与署名关联
-        val authors = workDao.getAuthorsByVersionId(version.workVersionId)
-        val workAuthors = workDao.getVersionAuthors(version.workVersionId)
+        val normalized = trimmed.removeSuffix("代").trim()
+        val allDynasties = categoryDao.getAllDynasties()
+        val matched = allDynasties.firstOrNull {
+            it.id.equals(trimmed, ignoreCase = true) ||
+                it.name == trimmed ||
+                it.name == normalized ||
+                it.name.removeSuffix("代") == normalized
+        } ?: return@withContext emptyList()
 
-        // 4. 获取七维分类判定记录
-        val classifications = workDao.getVersionClassifications(version.workVersionId)
+        val authorMap = getWorkAuthorNameMap()
+        val genreMap = getWorkGenreMap()
+        val result = mutableListOf<Work>()
+        val pageSize = 1000
+        var offset = 0
+        while (true) {
+            val page = categoryDao.getWorksByDynastyPaged(dynastyId = matched.id, limit = pageSize, offset = offset)
+            if (page.isEmpty()) break
+            for (entity in page) {
+                if (entity.status.equals("DEPRECATED", ignoreCase = true)) continue
+                val listItem = WorkListItemMapper.fromWork(
+                    work = entity,
+                    authorName = authorMap[entity.id],
+                    dynastyName = matched.name,
+                    genre = genreMap[entity.id] ?: Genre.POEM
+                )
+                result.add(listItem.toWork().copy(content = entity.content))
+            }
+            if (page.size < pageSize) break
+            offset += pageSize
+        }
+        result
+    }
 
-        // 5. 分类字典实体解析
-        val dynastyId = classifications.firstOrNull { it.dimensionType == "DYNASTY" }?.classificationId
-            ?: authors.firstOrNull()?.dynastyId
-        val dynasty = dynastyId?.let { categoryDao.getDynastyById(it) }
+    /**
+     * v0.4.0 获取 12 历史时代（按 sort_order 升序）
+     */
+    suspend fun getEras(): List<EraEntity> = withContext(dispatcher) {
+        categoryDao.getEras()
+    }
 
-        val genreId = classifications.firstOrNull { it.dimensionType == "GENRE" }?.classificationId
-        val genre = genreId?.let { categoryDao.getGenreById(it) }
+    /**
+     * v0.4.0 按层级获取体裁列表（level=1 返回诗/词/曲/赋/文 5 类）
+     */
+    suspend fun getGenres(level: Int = 1): List<GenreEntity> = withContext(dispatcher) {
+        categoryDao.getGenres(level)
+    }
 
-        val cipaiId = classifications.firstOrNull { it.dimensionType == "CIPAI" }?.classificationId
-        val cipai = cipaiId?.let { categoryDao.getCipaiById(it) }
+    /**
+     * v0.4.0 按父级 ID 获取二级体裁列表
+     */
+    suspend fun getGenres(parentId: String): List<GenreEntity> = withContext(dispatcher) {
+        categoryDao.getGenres(parentId)
+    }
 
-        val qupaiId = classifications.firstOrNull { it.dimensionType == "QUPAI" }?.classificationId
-        val qupai = qupaiId?.let { categoryDao.getQupaiById(it) }
+    /**
+     * v0.4.0 按时代筛选作品（works JOIN dynasties WHERE dynasties.era_id = :eraId）
+     */
+    suspend fun getWorksByEra(
+        eraId: String,
+        limit: Int = 20000,
+        offset: Int = 0
+    ): List<Work> = withContext(dispatcher) {
+        val page = categoryDao.getWorksByEra(eraId = eraId, limit = limit, offset = offset)
+        if (page.isEmpty()) return@withContext emptyList()
+        val contentById = page.associate { it.id to it.content }
+        mapWorksToListItems(page).map { item ->
+            item.toWork().copy(content = contentById[item.id].orEmpty())
+        }
+    }
 
-        val formId = classifications.firstOrNull { it.dimensionType == "FORM" }?.classificationId
-        val form = formId?.let { categoryDao.getFormById(it) }
+    /**
+     * v0.4.0 分页朝代筛选
+     */
+    suspend fun getWorksByDynastyPaged(dynastyId: String, limit: Int, offset: Int): List<WorkListItem> = withContext(dispatcher) {
+        val page = categoryDao.getWorksByDynastyPaged(dynastyId, limit, offset)
+        mapWorksToListItems(page)
+    }
 
-        // 6. 版权溯源与外部链接解析
-        val componentIds = components.map { it.componentId }
-        val attributions = if (componentIds.isNotEmpty()) {
-            workDao.getAttributionsByComponentIds(componentIds)
-        } else emptyList()
+    /**
+     * v0.4.0 分页词牌筛选
+     */
+    suspend fun getWorksByCipaiPaged(cipaiId: String, limit: Int, offset: Int): List<WorkListItem> = withContext(dispatcher) {
+        val page = categoryDao.getWorksByCipaiPaged(cipaiId, limit, offset)
+        mapWorksToListItems(page, forcedGenre = Genre.CI)
+    }
 
-        val workSourceLinks = workDao.getWorkSourceLinksByWorkId(work.workId)
-        val sourceLinkIds = (attributions.mapNotNull { it.externalSourceLinkId } + workSourceLinks.map { it.externalSourceLinkId }).distinct()
-        val externalSourceLinks = if (sourceLinkIds.isNotEmpty()) {
-            workDao.getExternalSourceLinksByIds(sourceLinkIds)
-        } else emptyList()
+    /**
+     * v0.4.0 分页曲牌筛选
+     */
+    suspend fun getWorksByQupaiPaged(qupaiId: String, limit: Int, offset: Int): List<WorkListItem> = withContext(dispatcher) {
+        val page = categoryDao.getWorksByQupaiPaged(qupaiId, limit, offset)
+        mapWorksToListItems(page, forcedGenre = Genre.QU)
+    }
 
-        return WorkEntityMapper.toDomainWork(
-            work = work,
-            version = version,
-            authors = authors,
-            workAuthors = workAuthors,
-            components = components,
-            versionContents = versionContents,
-            classifications = classifications,
-            dynasty = dynasty,
-            genre = genre,
-            cipai = cipai,
-            qupai = qupai,
-            form = form,
-            attributions = attributions,
-            externalSourceLinks = externalSourceLinks,
-            workSourceLinks = workSourceLinks
+    override suspend fun searchWorks(keyword: String): List<Work> = withContext(dispatcher) {
+        val trimmed = keyword.trim()
+        if (trimmed.isEmpty()) return@withContext emptyList()
+
+        val startMs = System.currentTimeMillis()
+        try {
+            val rows = searchDao.searchWorks(query = trimmed, limit = 100, offset = 0)
+            val dynastyMap = getDynastyNameMap()
+            val genreMap = getWorkGenreMap()
+            val list = rows.map { row ->
+                val entity = workDao.getWorkById(row.workId)
+                val dynastyName = entity?.dynastyId?.let { dynastyMap[it] } ?: ""
+                val resolvedGenre = genreMap[row.workId] ?: Genre.POEM
+                val listItem = WorkListItemMapper.fromWork(
+                    work = entity ?: WorksEntity(
+                        id = row.workId,
+                        title = row.title,
+                        foreword = null,
+                        content = row.content,
+                        dynastyId = null,
+                        updatedAt = 0L
+                    ),
+                    authorName = row.authorName,
+                    dynastyName = dynastyName,
+                    genre = resolvedGenre
+                )
+                listItem.toWork().copy(content = row.content)
+            }
+            val duration = System.currentTimeMillis() - startMs
+            AppLogger.i("RoomWorkRepository", "LIKE 搜索完成: 关键词='$trimmed', 命中=${list.size}首, 耗时=${duration}ms")
+            list
+        } catch (e: Exception) {
+            AppLogger.w("RoomWorkRepository", "LIKE 搜索失败，回退内存过滤: ${e.message}")
+            getWorkList()
+                .filter {
+                    it.title.contains(trimmed, ignoreCase = true) ||
+                        it.author.contains(trimmed, ignoreCase = true) ||
+                        it.excerpt.contains(trimmed, ignoreCase = true)
+                }
+                .take(100)
+                .map { it.toWork() }
+        }
+    }
+
+    override suspend fun getFavoriteWorks(): List<Work> = withContext(dispatcher) {
+        val favorites = userDao.getAllFavorites()
+        _favoriteIdsFlow.value = favorites.map { it.workId }.toSet()
+        favorites.mapNotNull { fav -> getWorkById(fav.workId) }
+    }
+
+    override suspend fun toggleFavorite(id: String): Boolean = withContext(dispatcher) {
+        val work = workDao.getWorkById(id)
+        if (work == null || work.status.equals("DEPRECATED", ignoreCase = true)) {
+            AppLogger.w("RoomWorkRepository", "收藏操作忽略: 目标作品不存在或已废弃: $id")
+            return@withContext false
+        }
+
+        val isFav = userDao.isFavorite(id)
+        if (isFav) {
+            val matching = userDao.getAllFavorites().filter { it.workId == id }
+            for (fav in matching) {
+                userDao.deleteFavorite(fav)
+            }
+            _favoriteIdsFlow.update { it - id }
+            false
+        } else {
+            userDao.insertFavorite(
+                UserFavoriteEntity(
+                    id = "fav_${id}_${System.currentTimeMillis()}",
+                    workId = id,
+                    createdAt = System.currentTimeMillis()
+                )
+            )
+            _favoriteIdsFlow.update { it + id }
+            true
+        }
+    }
+
+    override suspend fun getAnthologies(): List<Anthology> = withContext(dispatcher) {
+        cachedAnthologies?.let { return@withContext it }
+        val collections = collectionDao.getCollections(category = null)
+        val result = collections.map { col ->
+            val count = collectionDao.getWorksByCollectionId(col.id).size
+            CollectionMapper.toDomain(col, itemCount = count)
+        }
+        cachedAnthologies = result
+        result
+    }
+
+    override suspend fun getAnthologyById(id: String): Anthology? = withContext(dispatcher) {
+        val col = collectionDao.getCollectionById(id) ?: return@withContext null
+        val count = collectionDao.getWorksByCollectionId(col.id).size
+        CollectionMapper.toDomain(col, itemCount = count)
+    }
+
+    override suspend fun getWorksByAnthology(anthologyId: String): List<AnthologyWorkItem> = withContext(dispatcher) {
+        val col = collectionDao.getCollectionById(anthologyId) ?: return@withContext emptyList()
+        val items = collectionDao.getWorksByCollectionId(col.id)
+        val dynastyMap = getDynastyNameMap()
+        val authorMap = getWorkAuthorNameMap()
+        val genreMap = getWorkGenreMap()
+
+        items.map { item ->
+            val workEntity = item.work
+            val resolvedAuthor = authorMap[workEntity.id]
+                ?: workDao.getAuthorsByWorkId(workEntity.id).joinToString("、") { it.author.name }
+            val resolvedGenre = genreMap[workEntity.id]
+                ?: WorkDetailMapper.resolveGenre(workDao.getGenresByWorkId(workEntity.id))
+            val work = WorkListItemMapper.fromWork(
+                work = workEntity,
+                authorName = resolvedAuthor,
+                dynastyName = workEntity.dynastyId?.let { dynastyMap[it] },
+                genre = resolvedGenre
+            ).toWork().copy(content = workEntity.content)
+            CollectionMapper.toAnthologyWorkItem(col.id, item, work)
+        }
+    }
+
+    // ==================== UserDataDatabase 扩展用户能力（笔记与自建诗单） ====================
+
+    suspend fun getNotesByWork(workId: String): List<UserNoteEntity> = withContext(dispatcher) {
+        userDao.getNotesByWork(workId)
+    }
+
+    suspend fun saveNote(note: UserNoteEntity) = withContext(dispatcher) {
+        userDao.insertNote(note)
+    }
+
+    suspend fun deleteNote(note: UserNoteEntity) = withContext(dispatcher) {
+        userDao.deleteNote(note)
+    }
+
+    suspend fun getUserAnthologies(): List<UserAnthologyEntity> = withContext(dispatcher) {
+        userDao.getAllAnthologies()
+    }
+
+    suspend fun saveUserAnthology(anthology: UserAnthologyEntity) = withContext(dispatcher) {
+        userDao.insertAnthology(anthology)
+    }
+
+    suspend fun deleteUserAnthology(anthology: UserAnthologyEntity) = withContext(dispatcher) {
+        userDao.deleteAnthology(anthology)
+    }
+
+    suspend fun addWorkToUserAnthology(item: UserAnthologyItemEntity) = withContext(dispatcher) {
+        userDao.insertAnthologyItem(item)
+    }
+
+    suspend fun removeWorkFromUserAnthology(item: UserAnthologyItemEntity) = withContext(dispatcher) {
+        userDao.deleteAnthologyItem(item)
+    }
+
+    suspend fun getItemsByUserAnthology(anthologyId: String): List<UserAnthologyItemEntity> = withContext(dispatcher) {
+        userDao.getItemsByAnthology(anthologyId)
+    }
+
+    // ==================== 内部字典与检索辅助 ====================
+
+    private suspend fun getDynastyNameMap(): Map<String, String> {
+        cachedDynastyNames?.let { return it }
+        val eraMap = categoryDao.getEras().associate { it.id to it.name.trim() }
+        val map = categoryDao.getAllDynasties().associate { dynasty ->
+            val eraName = eraMap[dynasty.eraId]?.takeIf { it.isNotEmpty() }
+            dynasty.id to (eraName ?: dynasty.name.trim())
+        }
+        cachedDynastyNames = map
+        return map
+    }
+
+    private suspend fun getWorkAuthorNameMap(): Map<String, String> {
+        cachedAuthorNames?.let { return it }
+        val rows = workDao.getAllWorkAuthorNames()
+        val map = rows
+            .groupBy { it.workId }
+            .mapValues { (_, list) ->
+                list.map { it.name.trim() }
+                    .filter { it.isNotEmpty() }
+                    .distinct()
+                    .joinToString("、")
+            }
+            .filterValues { it.isNotEmpty() }
+        if (map.isNotEmpty()) {
+            cachedAuthorNames = map
+        }
+        return map
+    }
+
+    private suspend fun getWorkGenreMap(): Map<String, Genre> {
+        cachedWorkGenres?.let { return it }
+        val map = HashMap<String, Genre>()
+        val primaryPairs = listOf(
+            "g_shi" to Genre.POEM,
+            "g_ci" to Genre.CI,
+            "g_qu" to Genre.QU,
+            "g_wen" to Genre.WEN,
+            "g_fu" to Genre.WEN
         )
+        for ((genreId, domainGenre) in primaryPairs) {
+            val pageSize = 5000
+            var offset = 0
+            while (true) {
+                val page = categoryDao.getWorksByGenrePaged(genreId, limit = pageSize, offset = offset)
+                if (page.isEmpty()) break
+                for (w in page) {
+                    map.putIfAbsent(w.id, domainGenre)
+                }
+                if (page.size < pageSize) break
+                offset += pageSize
+            }
+        }
+        if (map.isNotEmpty()) {
+            cachedWorkGenres = map
+        }
+        return map
+    }
+
+    private suspend fun mapWorksToListItems(
+        works: List<WorksEntity>,
+        forcedGenre: Genre? = null
+    ): List<WorkListItem> {
+        if (works.isEmpty()) return emptyList()
+        val dynastyMap = getDynastyNameMap()
+        val authorMap = getWorkAuthorNameMap()
+        val genreMap = if (forcedGenre == null) getWorkGenreMap() else emptyMap()
+        return works.filterNot { it.status.equals("DEPRECATED", ignoreCase = true) }
+            .map { entity ->
+                val resolvedAuthor = authorMap[entity.id]
+                    ?: workDao.getAuthorsByWorkId(entity.id).joinToString("、") { it.author.name }
+                val resolvedGenre = forcedGenre
+                    ?: genreMap[entity.id]
+                    ?: WorkDetailMapper.resolveGenre(workDao.getGenresByWorkId(entity.id))
+                WorkListItemMapper.fromWork(
+                    work = entity,
+                    authorName = resolvedAuthor,
+                    dynastyName = entity.dynastyId?.let { dynastyMap[it] },
+                    genre = resolvedGenre
+                )
+            }
+    }
+
+    private suspend fun resolveGenreIds(input: String): List<String> {
+        val lower = input.lowercase()
+        when (lower) {
+            "poem", "g_shi", "诗" -> return listOf("g_shi")
+            "ci", "g_ci", "词" -> return listOf("g_ci")
+            "qu", "g_qu", "曲" -> return listOf("g_qu")
+            "wen", "文" -> return listOf("g_wen", "g_fu")
+            "g_wen" -> return listOf("g_wen")
+            "g_fu", "赋" -> return listOf("g_fu")
+        }
+
+        val primaries = categoryDao.getPrimaryGenres()
+        val matchedPrimary = primaries.firstOrNull {
+            it.id.equals(input, ignoreCase = true) || it.name == input
+        }
+        if (matchedPrimary != null) return listOf(matchedPrimary.id)
+
+        val secondaries = mutableListOf<GenreEntity>()
+        for (p in primaries) {
+            secondaries.addAll(categoryDao.getSecondaryGenres(p.id))
+        }
+        val matchedSecondary = secondaries.firstOrNull {
+            it.id.equals(input, ignoreCase = true) || it.name == input
+        }
+        if (matchedSecondary != null) return listOf(matchedSecondary.id)
+
+        return emptyList()
+    }
+
+    private fun mapGenreIdToDomain(genreId: String): Genre {
+        return when (genreId.lowercase()) {
+            "g_ci" -> Genre.CI
+            "g_qu" -> Genre.QU
+            "g_wen", "g_fu" -> Genre.WEN
+            else -> when {
+                genreId.startsWith("g_ci_", ignoreCase = true) -> Genre.CI
+                genreId.startsWith("g_qu_", ignoreCase = true) -> Genre.QU
+                genreId.startsWith("g_wen_", ignoreCase = true) ||
+                    genreId.startsWith("g_fu_", ignoreCase = true) -> Genre.WEN
+                else -> Genre.POEM
+            }
+        }
     }
 }

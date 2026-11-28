@@ -20,6 +20,7 @@ import com.shi.yun.data.repository.LocalThemePreferencesRepository
 import com.shi.yun.data.repository.ReadingPreferencesRepository
 import com.shi.yun.data.repository.ThemePreferencesRepository
 import com.shi.yun.data.local.ShiYunDatabase
+import com.shi.yun.data.local.UserDataDatabase
 import com.shi.yun.data.local.repository.RoomWorkRepository
 import com.shi.yun.data.repository.WorkRepository
 import com.shi.yun.ui.ShiApp
@@ -47,8 +48,12 @@ class MainActivity : ComponentActivity() {
         ShiYunDatabase.getInstance(applicationContext)
     }
 
+    private val userDatabase: UserDataDatabase by lazy {
+        UserDataDatabase.getInstance(applicationContext)
+    }
+
     private val workRepository: WorkRepository by lazy {
-        RoomWorkRepository(database)
+        RoomWorkRepository(database, userDatabase)
     }
 
     private val themeRepository: ThemePreferencesRepository by lazy {

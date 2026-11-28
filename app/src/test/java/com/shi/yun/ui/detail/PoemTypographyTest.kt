@@ -56,5 +56,8 @@ class PoemTypographyTest {
 
         assertEquals("赏析", AuxiliaryTab.APPRECIATION.displayName)
         assertEquals("赏", AuxiliaryTab.APPRECIATION.shortName)
+
+        assertEquals("背景", AuxiliaryTab.BACKGROUND.displayName)
+        assertEquals("背景", AuxiliaryTab.BACKGROUND.shortName)
     }
 }

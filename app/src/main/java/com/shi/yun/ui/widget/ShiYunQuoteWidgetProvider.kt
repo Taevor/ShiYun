@@ -18,6 +18,7 @@ import com.shi.yun.MainActivity
 import com.shi.yun.R
 import com.shi.yun.common.log.AppLogger
 import com.shi.yun.data.local.ShiYunDatabase
+import com.shi.yun.data.local.UserDataDatabase
 import com.shi.yun.data.local.repository.RoomWorkRepository
 import com.shi.yun.data.model.Work
 import com.shi.yun.data.util.PoemCoupletExtractor
@@ -237,7 +238,8 @@ class ShiYunQuoteWidgetProvider : AppWidgetProvider() {
          */
         suspend fun fetchAndSaveNewQuote(context: Context, appWidgetId: Int) {
             val database = ShiYunDatabase.getInstance(context)
-            val repo = RoomWorkRepository(database)
+            val userDatabase = UserDataDatabase.getInstance(context)
+            val repo = RoomWorkRepository(database, userDatabase)
             val recs = repo.getHomeRecommendations(1)
             val work = recs.firstOrNull() ?: return
             saveQuoteData(context, appWidgetId, work)

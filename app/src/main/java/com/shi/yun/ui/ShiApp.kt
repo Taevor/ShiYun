@@ -86,6 +86,7 @@ import kotlinx.coroutines.launch
 
 /**
  * 底部导航入口枚举（支持【首页】、【分类】、【搜索】与【收藏】四个一级入口）
+ * TODO: 作者主页未实现，v0.4.0 后续迭代补
  */
 enum class AppTab(val label: String) {
     HOME("首页"),
